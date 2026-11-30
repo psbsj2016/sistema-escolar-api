@@ -26,6 +26,7 @@ const arenaRoutes = require('./src/routes/arenaRoutes');
 const videoAulasRoutes = require('./src/routes/videoAulasRoutes');
 const pushRoutes = require('./src/routes/pushRoutes');
 const auditoriaRoutes = require('./src/routes/auditoriaRoutes');
+const emailMonitorRoutes = require('./src/routes/emailMonitorRoutes');
 const iniciarAutomacao = require('./src/services/automacao');
 
 const app = express();
@@ -111,6 +112,7 @@ app.use(verifyJWT);
 app.use('/escola', escolaRoutes);
 app.use('/usuarios', usuariosRoutes);
 app.use('/auditoria', auditoriaRoutes);
+app.use('/emails-monitor', emailMonitorRoutes);
 
 // 🚀 As rotas específicas TÊM de vir antes da rota geral do workspace!
 app.use('/workspace/avaliacoes', avaliacoesRoutes);
@@ -132,6 +134,7 @@ apiRouter.use('/workspace', workspaceRoutes);
 apiRouter.use('/escola', escolaRoutes);
 apiRouter.use('/usuarios', usuariosRoutes);
 apiRouter.use('/auditoria', auditoriaRoutes);
+apiRouter.use('/emails-monitor', emailMonitorRoutes);
 apiRouter.use('/', dataRoutes);
 
 // Aplica o espelho

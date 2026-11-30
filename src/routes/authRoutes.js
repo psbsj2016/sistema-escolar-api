@@ -13,6 +13,7 @@ const {
 } = require('@simplewebauthn/server');
 
 const resend = new Resend(process.env.RESEND_API_KEY);
+const emailMonitor = require('../services/emailMonitorService');
 const JWT_SECRET = process.env.JWT_SECRET;
 const FRONTEND_URL = process.env.FRONTEND_URL ? process.env.FRONTEND_URL : 'https://www.sistemaptt.com.br';
 const isProduction = process.env.NODE_ENV === 'production';
@@ -31,6 +32,22 @@ router.post('/enviar-codigo', async (req, res) => {
             to: email, 
             subject: '🔐 Seu Código de Acesso',
             html: `<div style="text-align:center;"><h2>Verificação:</h2><h1>${codigoGerado}</h1><p>Expira em 10 min.</p></div>`
+        });
+
+        const databaseTmp = await connectDB();
+        const escolaTmp = await databaseTmp.collection('escola').findOne({ email });
+        await emailMonitor.registrarEnvioEmail({
+            escolaId: escolaTmp?.escolaId || 'SISTEMA',
+            resendId: respostaResend?.data?.id || respostaResend?.id || null,
+            tipo: 'codigo_acesso',
+            tipoLabel: 'Código de Verificação (Cadastro)',
+            destinatarioNome: email,
+            destinatarioEmail: email,
+            remetente: 'Sistema PTT <contato@sistemaptt.com.br>',
+            assunto: '🔐 Seu Código de Acesso',
+            htmlEnviado: `<div style="text-align:center;"><h2>Verificação:</h2><h1>${codigoGerado}</h1><p>Expira em 10 min.</p></div>`,
+            status: respostaResend?.error ? 'falhou' : 'enviado',
+            erroDetalhe: respostaResend?.error ? (respostaResend.error?.message || JSON.stringify(respostaResend.error)) : null
         });
 
         if (respostaResend.error) return res.status(500).json({ error: 'Falha no servidor de e-mail. Tente novamente.' });
@@ -216,6 +233,20 @@ router.post('/recuperar-senha', async (req, res) => {
             to: email, 
             subject: '🔐 Redefinição de Senha',
             html: `<p>Clique abaixo para criar nova senha:</p><p><a href="${FRONTEND_URL}/index.html?reset=${tokenLimpo}">Redefinir minha senha</a></p>`
+        });
+
+        await emailMonitor.registrarEnvioEmail({
+            escolaId: user.escolaId || 'SISTEMA',
+            resendId: respostaResend?.data?.id || respostaResend?.id || null,
+            tipo: 'recuperar_senha',
+            tipoLabel: 'Redefinição de Senha',
+            destinatarioNome: user.nome || user.login || email,
+            destinatarioEmail: email,
+            remetente: 'Sistema PTT <contato@sistemaptt.com.br>',
+            assunto: '🔐 Redefinição de Senha',
+            htmlEnviado: `<p>E-mail de redefinição de senha enviado para <b>${email}</b>. <i>(Link de uso único ocultado por segurança.)</i></p>`,
+            status: respostaResend?.error ? 'falhou' : 'enviado',
+            erroDetalhe: respostaResend?.error ? (respostaResend.error?.message || JSON.stringify(respostaResend.error)) : null
         });
 
         if (respostaResend.error) return res.status(500).json({ error: "Erro no servidor de e-mail. Tente novamente." });

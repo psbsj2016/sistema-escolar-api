@@ -7,7 +7,8 @@ const webpush = require('web-push');
 const { Resend } = require('resend');
 
 // Inicialize o Resend com a chave segura do .env
-const resend = new Resend(process.env.RESEND_API_KEY); 
+const resend = new Resend(process.env.RESEND_API_KEY);
+const emailMonitor = require('../services/emailMonitorService'); 
 
 // 🔑 Configuração do Web Push para Alertas Instantâneos
 webpush.setVapidDetails(
@@ -408,11 +409,8 @@ router.post('/enviar-codigo-contrato', async (req, res) => {
         });
 
         const nomeEscola = escola.nome || 'Instituição de Ensino';
-        const resp = await resend.emails.send({
-            from: 'Matriculas <contato@sistemaptt.com.br>',
-            to: emailLimpo,
-            subject: `🔐 Código de Assinatura Eletrônica: ${codigo}`,
-            html: `
+        const assuntoOtp = `🔐 Código de Assinatura Eletrônica: ${codigo}`;
+        const htmlOtp = `
                 <div style="font-family:Arial,sans-serif; max-width:520px; margin:0 auto; color:#1e293b; border:1px solid #e2e8f0; border-radius:12px; padding:24px;">
                     <h2 style="margin:0 0 10px 0; color:#2c3e50;">🔐 Confirmação de Assinatura</h2>
                     <p style="font-size:14px; line-height:1.5;">Olá, <b>${nome || 'Contratante'}</b>! Use o código abaixo para confirmar a sua autoria e assinar eletronicamente o contrato com <b>${nomeEscola}</b>:</p>
@@ -421,7 +419,28 @@ router.post('/enviar-codigo-contrato', async (req, res) => {
                     </div>
                     <p style="font-size:12px; color:#64748b; margin:0;">Este código expira em 15 minutos. Se você não solicitou esta matrícula, ignore este e-mail.</p>
                 </div>
-            `
+            `;
+
+        const resp = await resend.emails.send({
+            from: 'Matriculas <contato@sistemaptt.com.br>',
+            to: emailLimpo,
+            subject: assuntoOtp,
+            html: htmlOtp
+        });
+
+        await emailMonitor.registrarEnvioEmail({
+            escolaId: escolaId || 'SISTEMA',
+            resendId: resp?.data?.id || resp?.id || null,
+            tipo: 'otp_contrato',
+            tipoLabel: 'Código OTP de Assinatura',
+            destinatarioNome: nome || 'Contratante',
+            destinatarioEmail: emailLimpo,
+            remetente: 'Matriculas <contato@sistemaptt.com.br>',
+            assunto: assuntoOtp,
+            htmlEnviado: htmlOtp,
+            anexos: [],
+            status: (resp && resp.error) ? 'falhou' : 'enviado',
+            erroDetalhe: (resp && resp.error) ? (resp.error?.message || JSON.stringify(resp.error)) : null
         });
 
         if (resp && resp.error) {
@@ -865,12 +884,37 @@ router.post('/receber-matricula', async (req, res) => {
                 `;
 
                 console.log("Enviando e-mail final pelo Resend...");
+                const assuntoBoasVindas = '🎉 Bem-vindo(a)! O seu Contrato e Carnês estão aqui';
+                const anexosLog = anexos.map(a => ({
+                    nome: a.filename,
+                    status: 'anexado',
+                    tamanhoBytes: Math.round((String(a.content || '').length * 3) / 4)
+                }));
+
                 const respostaResend = await resend.emails.send({
                     from: 'Matriculas <contato@sistemaptt.com.br>',
                     to: email,
-                    subject: '🎉 Bem-vindo(a)! O seu Contrato e Carnês estão aqui',
+                    subject: assuntoBoasVindas,
                     html: corpoDoEmail,
                     attachments: anexos
+                });
+
+                await emailMonitor.registrarEnvioEmail({
+                    escolaId,
+                    resendId: respostaResend?.data?.id || respostaResend?.id || null,
+                    tipo: 'boas_vindas_matricula',
+                    tipoLabel: 'Matrícula (Contrato + Carnê)',
+                    destinatarioNome: nome,
+                    destinatarioEmail: email,
+                    remetente: 'Matriculas <contato@sistemaptt.com.br>',
+                    assunto: assuntoBoasVindas,
+                    htmlEnviado: corpoDoEmail,
+                    anexos: anexosLog,
+                    status: respostaResend?.error ? 'falhou' : 'enviado',
+                    erroDetalhe: respostaResend?.error ? (respostaResend.error?.message || JSON.stringify(respostaResend.error)) : null,
+                    contratoId: idContratoGerado,
+                    alunoId: idAlunoGerado,
+                    idCarne: idLote
                 });
 
                 if (respostaResend.error) {
@@ -880,6 +924,23 @@ router.post('/receber-matricula', async (req, res) => {
                 }
             } catch (emailError) {
                 console.error("Erro ao tentar enviar o e-mail ou gerar PDF:", emailError);
+                await emailMonitor.registrarEnvioEmail({
+                    escolaId,
+                    resendId: null,
+                    tipo: 'boas_vindas_matricula',
+                    tipoLabel: 'Matrícula (Contrato + Carnê)',
+                    destinatarioNome: nome,
+                    destinatarioEmail: email,
+                    remetente: 'Matriculas <contato@sistemaptt.com.br>',
+                    assunto: '🎉 Bem-vindo(a)! O seu Contrato e Carnês estão aqui',
+                    htmlEnviado: '<p>Erro antes do envio (geração de PDF ou conexão com o Resend).</p>',
+                    anexos: [],
+                    status: 'falhou',
+                    erroDetalhe: emailError?.message || 'Erro ao gerar PDF ou disparar e-mail.',
+                    contratoId: idContratoGerado,
+                    alunoId: idAlunoGerado,
+                    idCarne: idLote
+                });
             }
         }
 
@@ -924,5 +985,24 @@ router.get('/stream-matricula/:escolaId', (req, res) => {
         global.escolaEmitter.removeListener('atualizacao-escola', enviarAtualizacao);
     });
 });
+
+// ============================================================================
+// 📡 WEBHOOK EM TEMPO REAL DO RESEND (Entregue / Aberto / Bounce / Spam)
+// ============================================================================
+router.post('/webhook/resend', async (req, res) => {
+    try {
+        await emailMonitor.processarWebhookResend(req.body || {});
+        res.status(200).json({ received: true });
+    } catch (e) {
+        console.error('Erro no webhook do Resend:', e);
+        res.status(200).json({ received: true });
+    }
+});
+
+router.helpers = {
+    gerarPdfBuffer,
+    montarHtmlCarnesOficial,
+    montarHtmlContratoOficial
+};
 
 module.exports = router;
