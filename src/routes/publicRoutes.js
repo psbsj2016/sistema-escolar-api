@@ -303,6 +303,16 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                         <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${dados.planoCurso || 'Não informado'}</span></div>
                         <div class="linha-dado"><span class="label">Dia de Vencimento</span><span class="valor">Todo dia ${dados.diaVencimento || '10'}</span></div>
                     </div>
+                        <div class="grid-2" style="margin-top: 12px;">
+                        <div class="linha-dado">
+                            <span class="label">Aceite do Contrato</span>
+                            <span class="valor" style="color: #15803d;">${dados.aceitoContrato === 'Sim' ? '✅ Aceito integralmente' : '✅ Registrado'}</span>
+                        </div>
+                        <div class="linha-dado">
+                            <span class="label">Uso de Imagem e Voz (Opcional)</span>
+                            <span class="valor" style="color: ${dados.autorizoImagemVoz === 'Sim' ? '#15803d' : '#64748b'};">${dados.autorizoImagemVoz === 'Sim' ? '✅ Autorizado (revogável a qualquer momento)' : '❌ Não autorizado'}</span>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="clausulas">
