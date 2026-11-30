@@ -160,7 +160,7 @@ function montarHtmlCarnesOficial(parcelas, nomeAluno, escola) {
 }
 
 // 🔐 FUNÇÃO DETERMINÍSTICA DE HASH SHA-256 (PROVA DE IMUTABILIDADE)
-function gerarHashContrato({ idContrato, escolaId, nome, cpf, email, planoCurso, conteudoHTML, assinaturaAluno, dataUTC }) {
+function gerarHashContrato({ idContrato, escolaId, nome, cpf, email, planoCurso: nomeCursoOficial, conteudoHTML, assinaturaAluno, dataUTC }) {
     const base = [
         String(idContrato || ''),
         String(escolaId || ''),
@@ -301,7 +301,7 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                         <span class="valor">${endereco} - Bairro: ${dados.bairro || ''} - ${dados.cidade || ''}/${dados.estado || ''}</span>
                     </div>
                     <div class="grid-2" style="margin-top: 12px;">
-                        <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${dados.planoCurso || 'Não informado'}</span></div>
+                        <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${dados.planoCurso || 'Não informado'}${dados.valorMensalidade !== undefined && dados.valorMensalidade !== null && !isNaN(Number(dados.valorMensalidade)) ? ' — R$ ' + Number(dados.valorMensalidade).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '/mês' : ''}</span></div>
                         <div class="linha-dado"><span class="label">Dia de Vencimento</span><span class="valor">Todo dia ${dados.diaVencimento || '10'}</span></div>
                     </div>
                         <div class="grid-2" style="margin-top: 12px;">
@@ -361,6 +361,74 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
 // 🌐 ROTAS DA API
 // ============================================================================
 
+// 🔎 AUXILIARES: Busca unificada de cursos (escolaId + donoId) e leitura segura de valor
+function parseValorCurso(val) {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+    if (val === null || val === undefined) return NaN;
+    let s = String(val).replace(/R\$/gi, '').replace(/\s+/g, '').trim();
+    if (!s) return NaN;
+    if (s.includes(',') && s.includes('.')) s = s.replace(/\./g, '').replace(',', '.');
+    else if (s.includes(',')) s = s.replace(',', '.');
+    const n = parseFloat(s);
+    return Number.isFinite(n) ? n : NaN;
+}
+
+function normalizarNomeCurso(str) {
+    return String(str || '')
+        .split(/\s*[—–-]\s*R\$/i)[0]
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+async function obterCursosDaEscolaPublico(database, escolaId, escolaDoc = null) {
+    const ids = new Set();
+    if (escolaId) ids.add(String(escolaId).trim());
+
+    const esc = escolaDoc || (escolaId ? await database.collection('escola').findOne({ escolaId: String(escolaId).trim() }) : null);
+    if (esc) {
+        if (esc.escolaId) ids.add(String(esc.escolaId).trim());
+        if (esc.donoId) ids.add(String(esc.donoId).trim());
+        if (esc.id) ids.add(String(esc.id).trim());
+
+        const criteriosUser = [];
+        if (esc.escolaId) criteriosUser.push({ escolaId: esc.escolaId });
+        if (esc.email) {
+            const escEmail = String(esc.email).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            criteriosUser.push({ login: new RegExp(`^${escEmail}$`, 'i') });
+        }
+        if (criteriosUser.length > 0) {
+            const usuariosEscola = await database.collection('usuarios').find({ $or: criteriosUser }).toArray();
+            usuariosEscola.forEach(u => {
+                if (u.id) ids.add(String(u.id).trim());
+                if (u.escolaId) ids.add(String(u.escolaId).trim());
+            });
+        }
+    }
+
+    const listaIds = Array.from(ids).filter(Boolean);
+    if (listaIds.length === 0) return [];
+
+    const cursosBrutos = await database.collection('cursos').find({
+        $or: [
+            { escolaId: { $in: listaIds } },
+            { donoId: { $in: listaIds } }
+        ]
+    }).toArray();
+
+    return cursosBrutos.map(c => {
+        const valorNum = parseValorCurso(c.valor);
+        return {
+            id: String(c.id || c._id || ''),
+            nome: String(c.nome || '').trim(),
+            carga: c.carga || '',
+            valor: Number.isFinite(valorNum) ? valorNum : 0
+        };
+    }).filter(c => c.nome);
+}
+
 router.get('/escola/:id', async (req, res) => {
     try {
         const database = await connectDB();
@@ -368,10 +436,13 @@ router.get('/escola/:id', async (req, res) => {
         const escola = await database.collection('escola').findOne({ escolaId: schoolIdClean });
         if (!escola) return res.status(404).json({ error: 'Escola não encontrada.' });
 
-            res.json({
+        const cursosPublicos = await obterCursosDaEscolaPublico(database, escola.escolaId, escola);
+
+        res.json({
             escolaId: escola.escolaId,
             configMatricula: escola.configMatricula || null,
-            configHub: escola.configHub || null 
+            configHub: escola.configHub || null,
+            cursos: cursosPublicos
         });
     } catch (error) {
         res.status(500).json({ error: 'Erro ao carregar matrícula.' });
@@ -686,23 +757,51 @@ router.post('/receber-matricula', async (req, res) => {
         const escola = await database.collection('escola').findOne({ escolaId: escolaId }) || {};
         const idAlunoGerado = crypto.randomUUID();
         
-        // 1. Gravação do Perfil do Aluno
+       // 1. BUSCA AUTOMÁTICA DO CURSO E VALOR REAL NO CADASTRO (Por ID ou nome normalizado)
+        const cursosEscola = await obterCursosDaEscolaPublico(database, escolaId, escola);
+        const cursoIdRecebido = String(dadosMatricula.cursoId || '').trim();
+        const nomeRecebidoLimpo = String(planoCurso || dadosMatricula.curso || '').split(/\s*[—–-]\s*R\$/i)[0].trim();
+        const nomeNormalizado = normalizarNomeCurso(nomeRecebidoLimpo);
+
+        let cursoEncontrado = null;
+        if (cursoIdRecebido) {
+            cursoEncontrado = cursosEscola.find(c => String(c.id) === cursoIdRecebido) || null;
+        }
+        if (!cursoEncontrado && nomeNormalizado) {
+            cursoEncontrado = cursosEscola.find(c => normalizarNomeCurso(c.nome) === nomeNormalizado) || null;
+        }
+        if (!cursoEncontrado && nomeNormalizado) {
+            cursoEncontrado = cursosEscola.find(c => {
+                const cn = normalizarNomeCurso(c.nome);
+                return cn && (cn.includes(nomeNormalizado) || nomeNormalizado.includes(cn));
+            }) || null;
+        }
+
+        const nomeCursoOficial = cursoEncontrado ? cursoEncontrado.nome : nomeRecebidoLimpo;
+        const cursoIdOficial = cursoEncontrado ? cursoEncontrado.id : cursoIdRecebido;
+        const valorCursoEncontrado = cursoEncontrado ? parseValorCurso(cursoEncontrado.valor) : NaN;
+        const valorMensalidade = Number.isFinite(valorCursoEncontrado) && valorCursoEncontrado >= 0
+            ? valorCursoEncontrado
+            : 150.00;
+
+        // Mantém dadosMatricula sincronizado para gravar igual no Aluno, Contrato, Carnê e PDF
+        dadosMatricula.curso = nomeCursoOficial;
+        dadosMatricula.planoCurso = nomeCursoOficial;
+        dadosMatricula.cursoId = cursoIdOficial;
+        dadosMatricula.valorMensalidade = valorMensalidade;
+
+        // 2. Gravação do Perfil do Aluno (já com o curso oficial vinculado!)
         const novoAluno = {
             ...dadosMatricula,
             id: idAlunoGerado,
+            curso: nomeCursoOficial,
+            planoCurso: nomeCursoOficial,
+            cursoId: cursoIdOficial,
+            valorMensalidade,
             status: 'Ativo',
             dataMatricula: new Date().toISOString()
         };
         await database.collection('alunos').insertOne(novoAluno);
-
-        // 2. BUSCA DO VALOR DO CURSO
-        let valorMensalidade = 150.00; 
-        if (planoCurso) {
-            const cursoEncontrado = await database.collection('cursos').findOne({ escolaId: escolaId, nome: planoCurso });
-            if (cursoEncontrado && cursoEncontrado.valor) {
-                valorMensalidade = parseFloat(cursoEncontrado.valor);
-            }
-        }
 
         // 3. GERADOR DO CARNÊ AUTOMÁTICO
         const parcelas = [];
@@ -870,7 +969,7 @@ router.post('/receber-matricula', async (req, res) => {
                         <p>Em anexo a este e-mail, encontrará:</p>
                         <ul>
                             <li><b>O seu Contrato de Matrícula</b> (cópia digital);</li>
-                            <li><b>O seu Carnê de Pagamento</b> (com as 12 mensalidades).</li>
+                            <li><b>O seu Carnê de Pagamento</b> (com a(s) mensalidade(s)).</li>
                         </ul>
 
                         <div style="background-color: #f4f6f7; border-left: 4px solid #27ae60; padding: 15px; margin: 20px 0;">
