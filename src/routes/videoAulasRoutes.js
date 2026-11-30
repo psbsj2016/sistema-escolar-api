@@ -125,30 +125,83 @@ async function verificarSeEhProfessorOuGestor(db, req) {
     }
 }
 
-// 🎯 Descobre com precisão todas as Turmas (IDs e Nomes) às quais o Aluno pertence DENTRO DA SUA ESCOLA
-async function obterTurmasDoAluno(db, userId, alunoRefId, escolaId) {
+// 🎯 Descobre TODAS as turmas e IDs vinculados ao aluno (unifica matrículas renovadas/duplicadas pelo ID, CPF, e-mail ou nome)
+async function obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId) {
     const chavesTurma = new Set();
+    const todosIds = new Set();
     try {
         const idsBusca = [userId, alunoRefId].filter(x => x && x !== 'undefined' && x !== 'null').map(String);
-        if (idsBusca.length === 0 || !escolaId) return [];
+        idsBusca.forEach(id => todosIds.add(id));
+        if (idsBusca.length === 0 || !escolaId) return { turmasNorm: [], todosIds: Array.from(todosIds) };
 
         const contaUser = await db.collection('usuarios').findOne({
             escolaId,
             $or: [{ id: { $in: idsBusca } }, { alunoRefId: { $in: idsBusca } }]
         });
 
-        const idsFicha = [...idsBusca];
-        if (contaUser?.alunoRefId) idsFicha.push(String(contaUser.alunoRefId));
-        if (contaUser?.id) idsFicha.push(String(contaUser.id));
+        const idsFicha = new Set(idsBusca);
+        if (contaUser?.alunoRefId) {
+            idsFicha.add(String(contaUser.alunoRefId));
+            todosIds.add(String(contaUser.alunoRefId));
+        }
+        if (contaUser?.id) {
+            idsFicha.add(String(contaUser.id));
+            todosIds.add(String(contaUser.id));
+        }
 
-        let fichaAluno = await db.collection('alunos').findOne({ escolaId, id: { $in: idsFicha } });
-        if (!fichaAluno && contaUser && (contaUser.nome || contaUser.login)) {
-            const nomeAlvo = String(contaUser.nome || contaUser.login).trim();
-            fichaAluno = await db.collection('alunos').findOne({
-                escolaId,
-                nome: new RegExp(`^\\s*${nomeAlvo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i')
+        const fichasIniciais = await db.collection('alunos').find({
+            escolaId,
+            id: { $in: Array.from(idsFicha) }
+        }).toArray();
+
+        const nomesBusca = new Set();
+        const emailsBusca = new Set();
+        const cpfsBusca = new Set();
+
+        const registrarChavesPessoa = (obj) => {
+            if (!obj) return;
+            if (obj.nome && String(obj.nome).trim()) nomesBusca.add(String(obj.nome).trim());
+            if (obj.email && String(obj.email).trim().includes('@')) emailsBusca.add(String(obj.email).trim().toLowerCase());
+            if (obj.login && String(obj.login).trim().includes('@')) emailsBusca.add(String(obj.login).trim().toLowerCase());
+            const cpfDig = String(obj.cpf || '').replace(/\D/g, '');
+            if (cpfDig.length === 11) cpfsBusca.add(cpfDig);
+        };
+
+        registrarChavesPessoa(contaUser);
+        fichasIniciais.forEach(registrarChavesPessoa);
+
+        // Busca TODAS as fichas da mesma pessoa nesta escola (evita que matrícula antiga esconda a renovada)
+        const criteriosExtras = [{ id: { $in: Array.from(idsFicha) } }];
+        nomesBusca.forEach(n => {
+            criteriosExtras.push({ nome: new RegExp(`^\\s*${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') });
+        });
+        emailsBusca.forEach(em => {
+            criteriosExtras.push({ email: new RegExp(`^\\s*${em.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') });
+        });
+
+        let todasFichasPessoa = await db.collection('alunos').find({
+            escolaId,
+            $or: criteriosExtras
+        }).toArray();
+
+        // Se achou mais fichas pelo CPF (mesmo com variação de nome/acento), inclui também
+        if (cpfsBusca.size > 0) {
+            const todasEscola = await db.collection('alunos').find({ escolaId }).project({ id: 1, cpf: 1, status: 1, turma: 1, turmaId: 1, turmas: 1 }).toArray();
+            todasEscola.forEach(a => {
+                const dig = String(a.cpf || '').replace(/\D/g, '');
+                if (dig && cpfsBusca.has(dig) && !todasFichasPessoa.some(x => String(x.id) === String(a.id))) {
+                    todasFichasPessoa.push(a);
+                }
             });
         }
+
+        // Prioriza sempre fichas ATIVAS; só usa inativas se o aluno não tiver nenhuma ativa
+        const fichasAtivas = todasFichasPessoa.filter(ehAlunoAtivo);
+        const fichasUsadas = fichasAtivas.length > 0 ? fichasAtivas : todasFichasPessoa;
+
+        fichasUsadas.forEach(f => {
+            if (f.id) todosIds.add(String(f.id));
+        });
 
         const extrairValor = (v) => {
             if (!v) return;
@@ -166,11 +219,11 @@ async function obterTurmasDoAluno(db, userId, alunoRefId, escolaId) {
             extrairValor(contaUser.turmaId);
             extrairValor(contaUser.turmas);
         }
-        if (fichaAluno) {
-            extrairValor(fichaAluno.turma);
-            extrairValor(fichaAluno.turmaId);
-            extrairValor(fichaAluno.turmas);
-        }
+        fichasUsadas.forEach(f => {
+            extrairValor(f.turma);
+            extrairValor(f.turmaId);
+            extrairValor(f.turmas);
+        });
 
         if (chavesTurma.size > 0) {
             const todasTurmas = await db.collection('turmas').find({ escolaId }).project({ id: 1, nome: 1 }).toArray();
@@ -184,7 +237,16 @@ async function obterTurmasDoAluno(db, userId, alunoRefId, escolaId) {
             });
         }
     } catch (e) {}
-    return Array.from(chavesTurma).filter(Boolean);
+
+    return {
+        turmasNorm: Array.from(chavesTurma).filter(Boolean),
+        todosIds: Array.from(todosIds).filter(Boolean)
+    };
+}
+
+async function obterTurmasDoAluno(db, userId, alunoRefId, escolaId) {
+    const info = await obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId);
+    return info.turmasNorm;
 }
 
 // 🔒 Verifica se um vídeo ou Live está liberado para o aluno (por Turma OU por Convite Direto do Professor!)
@@ -301,10 +363,13 @@ router.get('/catalogo', verificarToken, async (req, res) => {
             .toArray();
 
         let minhasTurmasNorm = [];
+        let meusIdsVinculados = [userId, alunoRefId].filter(Boolean).map(String);
         let videos = todosVideosEscola;
 
         if (!isGestorOuProf) {
-            minhasTurmasNorm = await obterTurmasDoAluno(db, userId, alunoRefId, escolaId);
+            const identidadeAluno = await obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId);
+            minhasTurmasNorm = identidadeAluno.turmasNorm;
+            meusIdsVinculados = identidadeAluno.todosIds;
             videos = todosVideosEscola.filter(v => itemLiberadoParaTurmasDoAluno(v, minhasTurmasNorm));
         }
 
@@ -331,7 +396,7 @@ router.get('/catalogo', verificarToken, async (req, res) => {
 
         const liveAtivaParaUsuario = livesAtivas.find(lv => {
             if (isGestorOuProf) return true;
-            return itemLiberadoParaTurmasDoAluno(lv, minhasTurmasNorm, [userId, alunoRefId]);
+            return itemLiberadoParaTurmasDoAluno(lv, minhasTurmasNorm, [meusIdsVinculados]);
         }) || null;
 
         // 🔒 BLINDADO: Apenas turmas da própria escola do gestor/professor!
@@ -351,6 +416,7 @@ router.get('/catalogo', verificarToken, async (req, res) => {
             success: true,
             permissaoGestao: isGestorOuProf,
             minhasTurmas: minhasTurmasNorm,
+            meusIdsVinculados: meusIdsVinculados,
             videos: videos,
             sequencias: Object.values(mapaAssuntos),
             liveAtiva: liveAtivaParaUsuario,
@@ -733,8 +799,8 @@ router.post('/live/pedir-entrada', verificarToken, async (req, res) => {
             return res.status(404).json({ success: false, error: 'Nenhuma transmissão ativa encontrada neste momento.' });
         }
 
-        const minhasTurmasNorm = await obterTurmasDoAluno(db, userId, alunoRefId, escolaId);
-        if (!itemLiberadoParaTurmasDoAluno(live, minhasTurmasNorm, [userId, alunoRefId])) {
+       const { turmasNorm: minhasTurmasNorm, todosIds: meusIdsAluno } = await obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId);
+        if (!itemLiberadoParaTurmasDoAluno(live, minhasTurmasNorm, meusIdsAluno)) {
             return res.status(403).json({
                 success: false,
                 error: `Esta transmissão pertence exclusivamente à turma "${live.destinoNome || 'selecionada'}".`
@@ -743,7 +809,7 @@ router.post('/live/pedir-entrada', verificarToken, async (req, res) => {
 
         const autorizados = Array.isArray(live.alunosAutorizados) ? live.alunosAutorizados.map(String) : [];
 
-        if (autorizados.includes(userId) || (alunoRefId && autorizados.includes(alunoRefId))) {
+        if (meusIdsAluno.some(id => autorizados.includes(id))) {
             return res.status(200).json({ success: true, status: 'autorizado', live });
         }
 
@@ -959,8 +1025,8 @@ router.get('/live/acesso/:token', verificarToken, async (req, res) => {
 
         const isGestorOuProf = await verificarSeEhProfessorOuGestor(db, req);
         if (!isGestorOuProf) {
-            const minhasTurmasNorm = await obterTurmasDoAluno(db, userId, alunoRefId, escolaId);
-            if (!itemLiberadoParaTurmasDoAluno(live, minhasTurmasNorm, [userId, alunoRefId])) {
+            const { turmasNorm: minhasTurmasNorm, todosIds: meusIdsAluno } = await obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId);
+            if (!itemLiberadoParaTurmasDoAluno(live, minhasTurmasNorm, meusIdsAluno)) {
                 return res.status(403).json({
                     success: false,
                     bloqueadoPorTurma: true,
@@ -1175,7 +1241,6 @@ router.get('/live/alunos-convidaveis', verificarToken, async (req, res) => {
         const podeConvidar = await verificarSeEhProfessorOuGestor(db, req);
         if (!podeConvidar) return res.status(403).json({ error: 'Apenas Professores e Gestores podem convidar alunos.' });
 
-        // 🔒 BLINDADO: Apenas alunos ativos da escola autenticada no JWT!
         const filtro = filtroTenant(req);
         const alunosBrutos = await db.collection('alunos').find(filtro).toArray();
         const alunosAtivos = alunosBrutos.filter(ehAlunoAtivo);
@@ -1185,52 +1250,90 @@ router.get('/live/alunos-convidaveis', verificarToken, async (req, res) => {
         const JANELA_ONLINE_MS = 35 * 1000;
         const mapaUnicos = new Map();
 
+        const obterChavePessoa = (aluno, contaUser) => {
+            const cpfDig = String(aluno?.cpf || '').replace(/\D/g, '');
+            if (cpfDig.length === 11) return `cpf_${cpfDig}`;
+            const em = String(aluno?.email || contaUser?.email || contaUser?.login || '').trim().toLowerCase();
+            if (em && em.includes('@')) return `email_${em}`;
+            const nm = normalizarTexto(contaUser?.nome || aluno?.nome || contaUser?.login || '');
+            if (nm) return `nome_${nm}`;
+            return `id_${String(contaUser?.id || aluno?.id)}`;
+        };
+
         alunosAtivos.forEach(aluno => {
+            const cpfAluno = String(aluno.cpf || '').replace(/\D/g, '');
+            const emailAluno = String(aluno.email || '').trim().toLowerCase();
+            const nomeAlunoNorm = normalizarTexto(aluno.nome || '');
+
             const contaUser = usuarios.find(u =>
                 (u.alunoRefId && String(u.alunoRefId) === String(aluno.id)) ||
-                (u.id && String(u.id) === String(aluno.id))
+                (u.id && String(u.id) === String(aluno.id)) ||
+                (emailAluno && (String(u.email || '').trim().toLowerCase() === emailAluno || String(u.login || '').trim().toLowerCase() === emailAluno)) ||
+                (nomeAlunoNorm && String(u.tipo || '').toLowerCase() === 'aluno' && normalizarTexto(u.nome || '') === nomeAlunoNorm)
             );
+
             const ultimoAcesso = contaUser?.ultimoAcesso || null;
             const isOnline = Boolean(ultimoAcesso && !isNaN(new Date(ultimoAcesso).getTime()) && (agoraMs - new Date(ultimoAcesso).getTime()) <= JANELA_ONLINE_MS);
 
-            const idChave = String(contaUser?.id || aluno.id);
+            const chavePessoa = obterChavePessoa(aluno, contaUser);
             const nomeFinal = String(contaUser?.nome || aluno.nome || contaUser?.login || 'Aluno').trim();
-            const turmaFinal = Array.isArray(aluno.turmas) && aluno.turmas.length > 0
-                ? aluno.turmas.join(', ')
-                : (aluno.turma || contaUser?.turma || 'Sem turma');
+            const turmasLista = Array.isArray(aluno.turmas) && aluno.turmas.length > 0
+                ? aluno.turmas.filter(Boolean).map(String)
+                : [aluno.turma || contaUser?.turma || ''].filter(Boolean).map(String);
 
-            mapaUnicos.set(idChave, {
-                userId: contaUser?.id ? String(contaUser.id) : String(aluno.id),
-                alunoRefId: String(aluno.id),
-                nome: nomeFinal,
-                turma: turmaFinal,
-                avatar: contaUser?.avatar || aluno.avatar || null,
-                isOnline: isOnline,
-                ultimoAcesso: ultimoAcesso
-            });
+            if (mapaUnicos.has(chavePessoa)) {
+                const prev = mapaUnicos.get(chavePessoa);
+                const turmasUnidas = Array.from(new Set([...(prev._turmas || []), ...turmasLista])).filter(Boolean);
+                prev._turmas = turmasUnidas;
+                prev.turma = turmasUnidas.join(', ') || 'Sem turma';
+                if (contaUser?.id && (!prev._temContaUser || isOnline)) {
+                    prev.userId = String(contaUser.id);
+                    prev._temContaUser = true;
+                }
+                if (isOnline) prev.isOnline = true;
+                if (!prev.avatar && (contaUser?.avatar || aluno.avatar)) prev.avatar = contaUser?.avatar || aluno.avatar;
+            } else {
+                mapaUnicos.set(chavePessoa, {
+                    userId: contaUser?.id ? String(contaUser.id) : String(aluno.id),
+                    alunoRefId: String(aluno.id),
+                    nome: nomeFinal,
+                    _turmas: turmasLista,
+                    _temContaUser: Boolean(contaUser?.id),
+                    turma: turmasLista.join(', ') || 'Sem turma',
+                    avatar: contaUser?.avatar || aluno.avatar || null,
+                    isOnline: isOnline,
+                    ultimoAcesso: ultimoAcesso
+                });
+            }
         });
 
         usuarios.forEach(u => {
             if (String(u.tipo || '').toLowerCase() !== 'aluno') return;
             const idChave = String(u.id || '');
-            if (!idChave || mapaUnicos.has(idChave)) return;
+            if (!idChave) return;
             if (u.alunoRefId && alunosBrutos.some(a => String(a.id) === String(u.alunoRefId) && !ehAlunoAtivo(a))) return;
+
+            const jaExiste = Array.from(mapaUnicos.values()).some(x => x.userId === idChave);
+            if (jaExiste) return;
 
             const ultimoAcesso = u.ultimoAcesso || null;
             const isOnline = Boolean(ultimoAcesso && !isNaN(new Date(ultimoAcesso).getTime()) && (agoraMs - new Date(ultimoAcesso).getTime()) <= JANELA_ONLINE_MS);
+            const chavePessoa = obterChavePessoa(null, u);
 
-            mapaUnicos.set(idChave, {
-                userId: idChave,
-                alunoRefId: u.alunoRefId ? String(u.alunoRefId) : '',
-                nome: String(u.nome || u.login || 'Aluno').trim(),
-                turma: u.turma || 'Aluno',
-                avatar: u.avatar || null,
-                isOnline: isOnline,
-                ultimoAcesso: ultimoAcesso
-            });
+            if (!mapaUnicos.has(chavePessoa)) {
+                mapaUnicos.set(chavePessoa, {
+                    userId: idChave,
+                    alunoRefId: u.alunoRefId ? String(u.alunoRefId) : '',
+                    nome: String(u.nome || u.login || 'Aluno').trim(),
+                    turma: u.turma || 'Aluno',
+                    avatar: u.avatar || null,
+                    isOnline: isOnline,
+                    ultimoAcesso: ultimoAcesso
+                });
+            }
         });
 
-        const listaOrdenada = Array.from(mapaUnicos.values()).sort((a, b) => {
+        const listaOrdenada = Array.from(mapaUnicos.values()).map(({ _turmas, _temContaUser, ...resto }) => resto).sort((a, b) => {
             if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
             return a.nome.localeCompare(b.nome, 'pt-BR');
         });
@@ -1266,7 +1369,9 @@ router.post('/live/convidar-aluno', verificarToken, async (req, res) => {
             return res.status(404).json({ error: 'Nenhuma aula ao vivo ativa encontrada neste momento.' });
         }
 
-        const idsConvidado = [alunoUserId, alunoRefId].filter(Boolean).map(String);
+        // Resolve TODOS os IDs vinculados a esse aluno (incluindo matrícula renovada/antiga)
+        const { todosIds } = await obterIdentidadeCompletaAluno(db, alunoUserId, alunoRefId, escolaId);
+        const idsConvidado = Array.from(new Set([alunoUserId, alunoRefId, ...todosIds].filter(Boolean).map(String)));
         const convidadosAtuais = Array.isArray(live.alunosConvidados) ? live.alunosConvidados.map(String) : [];
         const autorizadosAtuais = Array.isArray(live.alunosAutorizados) ? live.alunosAutorizados.map(String) : [];
 
