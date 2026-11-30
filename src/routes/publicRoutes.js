@@ -255,6 +255,19 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                 .label { font-weight: bold; color: #666; font-size: 11px; text-transform: uppercase; display: block; }
                 .valor { font-size: 14px; font-weight: bold; color: #222; }
                 .clausulas { font-size: 12px; text-align: justify; line-height: 1.5; margin-top: 22px; }
+                .clausulas p { margin: 0 0 8px 0; }
+                .clausulas h1, .clausulas h2, .clausulas h3, .clausulas h4 { color: #1e293b; margin: 14px 0 6px 0; text-align: left; }
+                .clausulas ul, .clausulas ol { padding-left: 22px; margin: 8px 0; }
+                .clausulas li { margin-bottom: 4px; }
+                .clausulas blockquote { border-left: 3px solid #3498db; margin: 10px 0; padding: 6px 12px; background: #f8fafc; }
+                .clausulas hr { border: none; border-top: 1px solid #cbd5e1; margin: 12px 0; }
+                .clausulas table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 11px; text-align: left; }
+                .clausulas th, .clausulas td { border: 1px solid #94a3b8; padding: 6px 8px; vertical-align: top; }
+                .clausulas th { background: #f1f5f9; color: #0f172a; font-weight: bold; }
+                .clausulas tr { page-break-inside: avoid; }
+                .clausulas .ql-align-center { text-align: center; }
+                .clausulas .ql-align-right { text-align: right; }
+                .clausulas .ql-align-justify { text-align: justify; }
                 .assinaturas-grid { display: flex; justify-content: space-between; align-items: flex-end; gap: 25px; margin-top: 35px; text-align: center; page-break-inside: avoid; }
                 .assinatura-col { flex: 1; }
                 .linha-ass { border-top: 1px solid #333; padding-top: 6px; font-size: 12px; }
