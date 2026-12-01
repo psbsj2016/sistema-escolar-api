@@ -47,22 +47,29 @@ router.get(['/workspace-aulas-video', '/workspace-aulas-video.html'], (req, res)
 // 📄 FUNÇÕES GERADORAS DE PDF (VIA API EXTERNA - API2PDF)
 // ============================================================================
 
+function escHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/[&<>"']/g, m => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[m]));
+}
+
 async function gerarPdfBuffer(htmlContent) {
     console.log("⏳ Solicitando PDF ultra-rápido à API2PDF...");
-    
-    // O fetch nativo do Node.js envia o HTML para a nuvem da API2PDF
+
     const response = await fetch('https://v2.api2pdf.com/chrome/pdf/html', {
         method: 'POST',
         headers: {
-            'Authorization': process.env.API2PDF_KEY, // A chave que colocou no Render
+            'Authorization': process.env.API2PDF_KEY,
             'Content-Type': 'application/json'
         },
+        signal: AbortSignal.timeout(25000),
         body: JSON.stringify({
             html: htmlContent,
             inline: true,
             options: {
                 printBackground: true,
-                marginTop: 0.4, // Aproximadamente 10mm
+                marginTop: 0.4,
                 marginBottom: 0.4,
                 marginLeft: 0.4,
                 marginRight: 0.4
@@ -71,28 +78,28 @@ async function gerarPdfBuffer(htmlContent) {
     });
 
     const data = await response.json();
-    
+
     if (!data.FileUrl) {
         console.error("🚨 Erro da API2PDF:", data);
         throw new Error("Falha ao processar o PDF na nuvem.");
     }
 
     console.log("✅ PDF gerado na nuvem! Fazendo download do documento...");
-    
-    // Transforma o link recebido num ficheiro digital (Buffer) para o Resend
-    const pdfResponse = await fetch(data.FileUrl);
+
+    const pdfResponse = await fetch(data.FileUrl, { signal: AbortSignal.timeout(25000) });
     const arrayBuffer = await pdfResponse.arrayBuffer();
     return Buffer.from(arrayBuffer);
 }
 
 // 🎨 CONSTRUTOR DO HTML DO CARNÊ (Idêntico ao financeiro.js + CNPJ)
 function montarHtmlCarnesOficial(parcelas, nomeAluno, escola) {
-    const nomeEscola = escola.nome || 'INSTITUIÇÃO';
-    const bancoNome = escola.banco || 'Não Configurado';
-    const chavePix = escola.chavePix || 'Não Configurada';
-    
-    const imgLogo = escola.foto ? `<img src="${escola.foto}" style="max-height:30px; object-fit:contain;">` : `<div style="font-size:11px; font-weight:bold;">${nomeEscola}</div>`;
-    const cnpjCanhoto = escola.cnpj ? `<div style="font-size: 8px; color: #555; margin-top: 3px; font-weight: bold;">CNPJ: ${escola.cnpj}</div>` : '';
+    const nomeEscola = escHtml(escola.nome || 'INSTITUIÇÃO');
+    const bancoNome = escHtml(escola.banco || 'Não Configurado');
+    const chavePix = escHtml(escola.chavePix || 'Não Configurada');
+    const nomeAlunoEsc = escHtml(nomeAluno || 'Aluno');
+
+    const imgLogo = escola.foto ? `<img src="${escHtml(escola.foto)}" style="max-height:30px; object-fit:contain;">` : `<div style="font-size:11px; font-weight:bold;">${nomeEscola}</div>`;
+    const cnpjCanhoto = escola.cnpj ? `<div style="font-size: 8px; color: #555; margin-top: 3px; font-weight: bold;">CNPJ: ${escHtml(escola.cnpj)}</div>` : '';
     
     const qrCodeUrl = (escola.qrCodeImagem && escola.qrCodeImagem.length > 50 && !escola.qrCodeImagem.includes('placehold')) 
         ? escola.qrCodeImagem 
@@ -118,7 +125,7 @@ function montarHtmlCarnesOficial(parcelas, nomeAluno, escola) {
         const dataVenc = p.vencimento.split('-').reverse().join('/');
         const valorF = parseFloat(p.valor).toLocaleString('pt-BR', {minimumFractionDigits: 2});
         const nossoNumero = p.id.slice(-8).toUpperCase();
-        const primeiroNomeAluno = nomeAluno.split(' ')[0];
+        const primeiroNomeAluno = escHtml(String(nomeAluno || 'Aluno').split(' ')[0]);
 
         return `
         <div class="carne-wrapper">
@@ -142,7 +149,7 @@ function montarHtmlCarnesOficial(parcelas, nomeAluno, escola) {
                     <div><div style="font-size: 9px; color: #777;">Vencimento</div><div style="font-weight: bold; font-size: 12px; color: #c0392b;">${dataVenc}</div></div>
                     <div><div style="font-size: 9px; color: #777;">Valor</div><div style="font-weight: bold; font-size: 12px;">R$ ${valorF}</div></div>
                 </div>
-                <div style="font-size: 10px; margin-bottom: 5px;"><b>Ref:</b> ${p.descricao} | <b>Pagador:</b> ${nomeAluno}</div>
+                <div style="font-size: 10px; margin-bottom: 5px;"><b>Ref:</b> ${p.descricao} | <b>Pagador:</b> ${nomeAlunoEsc}</div>
                 <div style="display: flex; justify-content: space-between; align-items: flex-end;">
                     <div>
                         <div style="font-size: 10px; font-weight: bold; color:#27ae60;">PAGAMENTO VIA PIX</div>
@@ -211,9 +218,16 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
         </div>
     `;
 
-    const dataNascimentoF = dados.nascimento ? dados.nascimento.split('-').reverse().join('/') : 'Não informado';
-    const telefone = dados.telefone || dados.whatsapp || dados.celular || 'Não informado';
-    const endereco = `${dados.rua || ''}, Nº ${dados.numero || 'S/N'} ${dados.complemento ? ' - ' + dados.complemento : ''}`;
+    const dataNascimentoF = dados.nascimento ? escHtml(String(dados.nascimento).split('-').reverse().join('/')) : 'Não informado';
+    const telefone = escHtml(dados.telefone || dados.whatsapp || dados.celular || 'Não informado');
+    const cidadeUf = [dados.cidade, dados.estado].map(v => String(v || '').trim()).filter(Boolean).join('/');
+    const partesEnd = [
+        `${dados.rua || ''}${dados.numero ? ', Nº ' + dados.numero : ''}${dados.complemento ? ' - ' + dados.complemento : ''}`.trim(),
+        dados.bairro ? `Bairro: ${dados.bairro}` : '',
+        cidadeUf,
+        dados.cep ? `CEP: ${dados.cep}` : ''
+    ].filter(Boolean);
+    const enderecoCompletoPdf = escHtml(partesEnd.join(' • ') || 'Não informado');
 
     const fusoBR = { timeZone: 'America/Sao_Paulo' };
     const dataRef = metaJuridica.dataUTC ? new Date(metaJuridica.dataUTC) : new Date();
@@ -285,12 +299,12 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                 <div class="ficha-box">
                     <h3 class="ficha-titulo">📝 Ficha de Matrícula e Dados do Contratante</h3>
                     <div class="grid-2">
-                        <div class="linha-dado"><span class="label">Nome Completo</span><span class="valor">${dados.nome || 'Não informado'}</span></div>
-                        <div class="linha-dado"><span class="label">E-mail</span><span class="valor">${dados.email || 'Não informado'}</span></div>
+                        <div class="linha-dado"><span class="label">Nome Completo</span><span class="valor">${escHtml(dados.nome || 'Não informado')}</span></div>
+                        <div class="linha-dado"><span class="label">E-mail</span><span class="valor">${escHtml(dados.email || 'Não informado')}</span></div>
                     </div>
                     <div class="grid-2">
-                        <div class="linha-dado"><span class="label">CPF</span><span class="valor">${dados.cpf || 'Não informado'}</span></div>
-                        <div class="linha-dado"><span class="label">RG</span><span class="valor">${dados.rg || 'Não informado'}</span></div>
+                        <div class="linha-dado"><span class="label">CPF</span><span class="valor">${escHtml(dados.cpf || 'Não informado')}</span></div>
+                        <div class="linha-dado"><span class="label">RG</span><span class="valor">${escHtml(dados.rg || 'Não informado')}</span></div>
                     </div>
                     <div class="grid-2">
                         <div class="linha-dado"><span class="label">Data de Nascimento</span><span class="valor">${dataNascimentoF}</span></div>
@@ -298,10 +312,10 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                     </div>
                     <div style="margin-top: 12px;" class="linha-dado">
                         <span class="label">Endereço Completo</span>
-                        <span class="valor">${endereco} - Bairro: ${dados.bairro || ''} - ${dados.cidade || ''}/${dados.estado || ''}</span>
+                        <span class="valor">${enderecoCompletoPdf}</span>
                     </div>
                     <div class="grid-2" style="margin-top: 12px;">
-                        <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${dados.planoCurso || 'Não informado'}${dados.valorMensalidade !== undefined && dados.valorMensalidade !== null && !isNaN(Number(dados.valorMensalidade)) ? ' — R$ ' + Number(dados.valorMensalidade).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '/mês' : ''}</span></div>
+                        <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${escHtml(dados.planoCurso || 'Não informado')}${dados.valorMensalidade !== undefined && dados.valorMensalidade !== null && !isNaN(Number(dados.valorMensalidade)) ? ' — R$ ' + Number(dados.valorMensalidade).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '/mês' : ''}</span></div>
                         <div class="linha-dado"><span class="label">Dia de Vencimento</span><span class="valor">Todo dia ${dados.diaVencimento || '10'}</span></div>
                     </div>
                         <div class="grid-2" style="margin-top: 12px;">
@@ -324,15 +338,15 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                     <div class="assinatura-col">
                         ${assinaturaAlunoImg}
                         <div class="linha-ass">
-                            <b>${dados.resp_nome || dados.nome || 'Contratante'}</b><br>
+                            <b>${escHtml(dados.resp_nome || dados.nome || 'Contratante')}</b><br>
                             <span style="color:#555; font-size:10.5px;">Assinatura do Responsável / Aluno</span>
                         </div>
                     </div>
                     <div class="assinatura-col">
                         ${assinaturaInstImg}
                         <div class="linha-ass">
-                            <b>${nomeRep}</b><br>
-                            <span style="color:#555; font-size:10.5px;">${cargoRep} — Assinatura da Instituição</span>
+                            <b>${escHtml(nomeRep)}</b><br>
+                            <span style="color:#555; font-size:10.5px;">${escHtml(cargoRep)} — Assinatura da Instituição</span>
                         </div>
                     </div>
                 </div>
@@ -438,8 +452,14 @@ router.get('/escola/:id', async (req, res) => {
 
         const cursosPublicos = await obterCursosDaEscolaPublico(database, escola.escolaId, escola);
 
+        const corSec = escola.corSecundaria || escola.corPrimaria || escola.configMatricula?.corSecundaria || '';
+        const logoOficial = escola.logoUrl || escola.foto || escola.configMatricula?.logoUrl || '';
+
         res.json({
             escolaId: escola.escolaId,
+            nomeEscola: escola.nome || '',
+            logoUrl: logoOficial,
+            corSecundaria: corSec,
             configMatricula: escola.configMatricula || null,
             configHub: escola.configHub || null,
             cursos: cursosPublicos
@@ -484,7 +504,7 @@ router.post('/enviar-codigo-contrato', async (req, res) => {
         const htmlOtp = `
                 <div style="font-family:Arial,sans-serif; max-width:520px; margin:0 auto; color:#1e293b; border:1px solid #e2e8f0; border-radius:12px; padding:24px;">
                     <h2 style="margin:0 0 10px 0; color:#2c3e50;">🔐 Confirmação de Assinatura</h2>
-                    <p style="font-size:14px; line-height:1.5;">Olá, <b>${nome || 'Contratante'}</b>! Use o código abaixo para confirmar a sua autoria e assinar eletronicamente o contrato com <b>${nomeEscola}</b>:</p>
+                    <p style="font-size:14px; line-height:1.5;">${nome || 'Contratante'}! Use o código abaixo para confirmar a sua autoria e assinar eletronicamente o contrato com <b>${escHtml(nomeEscola)}</b>:</p>
                     <div style="background:#f1f5f9; border:2px dashed #2563eb; border-radius:10px; padding:18px; text-align:center; font-size:32px; font-weight:900; letter-spacing:8px; color:#1d4ed8; margin:18px 0;">
                         ${codigo}
                     </div>
@@ -945,32 +965,54 @@ router.post('/receber-matricula', async (req, res) => {
             try {
                 console.log("Iniciando conversão de HTML para PDF via API externa...");
                 
-                const htmlDoContrato = montarHtmlContratoOficial(conteudoHTML, escola, dadosMatricula, metaJuridica);
+               const htmlDoContrato = montarHtmlContratoOficial(conteudoContratoSeguro, escola, dadosMatricula, metaJuridica);
                 const htmlDoCarne = montarHtmlCarnesOficial(parcelas, nome, escola);
-                
-                // Pede os PDFs à API
-                const contratoPdfBuffer = await gerarPdfBuffer(htmlDoContrato);
-                const carnesPdfBuffer = await gerarPdfBuffer(htmlDoCarne);
-                console.log("✅ Ficheiros PDF prontos para envio!");
 
-                // Prepara os Anexos
+                // ⚡ Gera os 2 PDFs em paralelo (corta o tempo de espera pela metade!)
+                const [resPdfContrato, resPdfCarne] = await Promise.allSettled([
+                    gerarPdfBuffer(htmlDoContrato),
+                    gerarPdfBuffer(htmlDoCarne)
+                ]);
+
                 const anexos = [];
-                if (contratoPdfBuffer) {
-                    anexos.push({ 
-                        filename: 'Contrato_Assinado.pdf', 
-                        content: Buffer.from(contratoPdfBuffer).toString('base64')
+                const anexosLog = [];
+                const falhasPdf = [];
+
+                if (resPdfContrato.status === 'fulfilled' && resPdfContrato.value) {
+                    anexos.push({
+                        filename: 'Contrato_Assinado.pdf',
+                        content: Buffer.from(resPdfContrato.value).toString('base64')
                     });
+                    anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'anexado', tamanhoBytes: resPdfContrato.value.length });
+                } else {
+                    const msgErr1 = resPdfContrato.reason?.message || 'Falha ao gerar PDF do contrato';
+                    falhasPdf.push(`Contrato: ${msgErr1}`);
+                    anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'erro', erro: msgErr1 });
                 }
-                anexos.push({ 
-                    filename: 'Carnes_Mensalidades.pdf', 
-                    content: Buffer.from(carnesPdfBuffer).toString('base64')
-                });
+
+                if (resPdfCarne.status === 'fulfilled' && resPdfCarne.value) {
+                    anexos.push({
+                        filename: 'Carnes_Mensalidades.pdf',
+                        content: Buffer.from(resPdfCarne.value).toString('base64')
+                    });
+                    anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'anexado', tamanhoBytes: resPdfCarne.value.length });
+                } else {
+                    const msgErr2 = resPdfCarne.reason?.message || 'Falha ao gerar PDF dos carnês';
+                    falhasPdf.push(`Carnê: ${msgErr2}`);
+                    anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'erro', erro: msgErr2 });
+                }
+
+                if (anexos.length === 0) {
+                    throw new Error(falhasPdf.join(' | ') || 'Falha ao gerar os PDFs.');
+                }
+
+                console.log(`✅ ${anexos.length} PDF(s) prontos para envio!`);
 
                 const corpoDoEmail = `
                     <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; line-height: 1.6;">
-                        <h2 style="color: #2c3e50;">Olá, ${nome}! 🎉</h2>
-                        <p>É com grande alegria que lhe damos as boas-vindas à <b>${escola.nome || 'nossa instituição'}</b>!</p>
-                        <p>A sua matrícula no curso <b>${nomeCursoOficial || planoCurso || 'selecionado'}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
+                        <h2 style="color: #2c3e50;">Olá, ${escHtml(nome)}! 🎉</h2>
+                        <p>É com grande alegria que lhe damos as boas-vindas à <b>${escHtml(escola.nome || 'nossa instituição')}</b>!</p>
+                        <p>A sua matrícula no curso <b>${escHtml(nomeCursoOficial || planoCurso || 'selecionado')}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
                         
                         <p>Em anexo a este e-mail, encontrará:</p>
                         <ul>
@@ -984,17 +1026,12 @@ router.post('/receber-matricula', async (req, res) => {
                         </div>
 
                         <p>Com os melhores cumprimentos,<br>
-                        <b>Equipe ${escola.nome || 'PTT CURSOS'}</b></p>
+                        <b>Equipe ${escHtml(escola.nome || 'PTT CURSOS')}</b></p>
                     </div>
                 `;
 
                 console.log("Enviando e-mail final pelo Resend...");
                 const assuntoBoasVindas = '🎉 Bem-vindo(a)! O seu Contrato e Carnês estão aqui';
-                const anexosLog = anexos.map(a => ({
-                    nome: a.filename,
-                    status: 'anexado',
-                    tamanhoBytes: Math.round((String(a.content || '').length * 3) / 4)
-                }));
 
                 const respostaResend = await resend.emails.send({
                     from: 'Matriculas <contato@sistemaptt.com.br>',
@@ -1016,7 +1053,7 @@ router.post('/receber-matricula', async (req, res) => {
                     htmlEnviado: corpoDoEmail,
                     anexos: anexosLog,
                     status: respostaResend?.error ? 'falhou' : 'enviado',
-                    erroDetalhe: respostaResend?.error ? (respostaResend.error?.message || JSON.stringify(respostaResend.error)) : null,
+                    erroDetalhe: respostaResend?.error ? (respostaResend.error?.message || JSON.stringify(respostaResend.error)) : (falhasPdf.length > 0 ? falhasPdf.join(' | ') : null),
                     contratoId: idContratoGerado,
                     alunoId: idAlunoGerado,
                     idCarne: idLote
@@ -1094,8 +1131,42 @@ router.get('/stream-matricula/:escolaId', (req, res) => {
 // ============================================================================
 // 📡 WEBHOOK EM TEMPO REAL DO RESEND (Entregue / Aberto / Bounce / Spam)
 // ============================================================================
+function verificarAssinaturaWebhookResend(req) {
+    const segredo = String(process.env.RESEND_WEBHOOK_SECRET || '').trim();
+    if (!segredo) return true; // Continua funcionando enquanto o segredo ainda não foi colado no Render
+
+    const svixId = String(req.headers['svix-id'] || '').trim();
+    const svixTimestamp = String(req.headers['svix-timestamp'] || '').trim();
+    const svixSignature = String(req.headers['svix-signature'] || '').trim();
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+
+    if (!svixId || !svixTimestamp || !svixSignature) return false;
+
+    const tsNum = Number(svixTimestamp);
+    const agoraSeg = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(tsNum) || Math.abs(agoraSeg - tsNum) > 300) return false;
+
+    const chaveBase64 = segredo.startsWith('whsec_') ? segredo.slice(6) : segredo;
+    const chaveBytes = Buffer.from(chaveBase64, 'base64');
+    const esperado = crypto
+        .createHmac('sha256', chaveBytes)
+        .update(`${svixId}.${svixTimestamp}.${rawBody}`, 'utf8')
+        .digest('base64');
+
+    const assinaturas = svixSignature.split(' ').map(item => item.split(',')[1]).filter(Boolean);
+    return assinaturas.some(sig => {
+        const a = Buffer.from(sig, 'utf8');
+        const b = Buffer.from(esperado, 'utf8');
+        return a.length === b.length && crypto.timingSafeEqual(a, b);
+    });
+}
+
 router.post('/webhook/resend', async (req, res) => {
     try {
+        if (!verificarAssinaturaWebhookResend(req)) {
+            console.warn('⚠️ Webhook Resend bloqueado: assinatura inválida.');
+            return res.status(401).json({ error: 'Assinatura do webhook inválida.' });
+        }
         await emailMonitor.processarWebhookResend(req.body || {});
         res.status(200).json({ received: true });
     } catch (e) {

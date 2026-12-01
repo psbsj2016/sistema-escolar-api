@@ -17,6 +17,7 @@ const emailMonitor = require('../services/emailMonitorService');
 const JWT_SECRET = process.env.JWT_SECRET;
 const FRONTEND_URL = process.env.FRONTEND_URL ? process.env.FRONTEND_URL : 'https://www.sistemaptt.com.br';
 const isProduction = process.env.NODE_ENV === 'production';
+const escapeRegex = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 router.post('/enviar-codigo', async (req, res) => {
     let { email } = req.body;
@@ -151,11 +152,15 @@ router.post('/validar-cadastro', async (req, res) => {
 });
 
 router.post('/login', async (req, res) => {
-    let { login, senha, sistema } = req.body;
+   let { login, senha, sistema } = req.body || {};
+    if (!login || !senha) {
+        return res.status(400).json({ error: 'Informe login e senha.' });
+    }
+    const loginLimpo = String(login).replace('*FORCAR', '').trim();
     const database = await connectDB();
-    const user = await database.collection('usuarios').findOne({ login: new RegExp(`^${login.replace('*FORCAR','')}$`, 'i') });
+    const user = await database.collection('usuarios').findOne({ login: new RegExp(`^${escapeRegex(loginLimpo)}$`, 'i') });
     
-    if (!user || !(await bcrypt.compare(senha, user.senha))) {
+    if (!user || !(await bcrypt.compare(String(senha), user.senha))) {
         return res.status(401).json({ error: 'Credenciais inválidas.' });
     }
     
@@ -165,7 +170,7 @@ router.post('/login', async (req, res) => {
     }
 
     let escolaIdFinal = user.escolaId;
-    const escolaVinculada = await database.collection('escola').findOne({ $or: [{ escolaId: user.escolaId }, { email: new RegExp(`^${user.login}$`, 'i') }, { donoId: user.id }] });
+    const escolaVinculada = await database.collection('escola').findOne({ $or: [{ escolaId: user.escolaId }, { email: new RegExp(`^${escapeRegex(user.login)}$`, 'i') }, { donoId: user.id }] });
 
     if (escolaVinculada && escolaVinculada.escolaId) {
         escolaIdFinal = escolaVinculada.escolaId;
@@ -186,7 +191,7 @@ router.post('/login', async (req, res) => {
     if (user.tipo === 'Aluno') {
         const alunoMatriculado = user.alunoRefId
             ? await database.collection('alunos').findOne({ id: String(user.alunoRefId) })
-            : await database.collection('alunos').findOne({ login: new RegExp(`^${user.login}$`, 'i') });
+            : await database.collection('alunos').findOne({ login: new RegExp(`^${escapeRegex(user.login)}$`, 'i') });
 
         if (alunoMatriculado) {
             const st = String(alunoMatriculado.status || 'Ativo').trim().toLowerCase();
@@ -436,7 +441,7 @@ router.post('/biometria/verificar-login', async (req, res) => {
             await database.collection('usuarios').updateOne({ id: user.id }, { $unset: { currentChallenge: "" } });
 
             let escolaIdFinal = user.escolaId;
-            const escolaVinculada = await database.collection('escola').findOne({ $or: [{ escolaId: user.escolaId }, { email: new RegExp(`^${user.login}$`, 'i') }, { donoId: user.id }] });
+            const escolaVinculada = await database.collection('escola').findOne({ $or: [{ escolaId: user.escolaId }, { email: new RegExp(`^${escapeRegex(user.login)}$`, 'i') }, { donoId: user.id }] });
             if (escolaVinculada && escolaVinculada.escolaId) escolaIdFinal = escolaVinculada.escolaId;
             else if (!escolaIdFinal) escolaIdFinal = user.id;
 

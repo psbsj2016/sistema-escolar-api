@@ -69,7 +69,14 @@ app.use((req, res, next) => {
 });
 
 // Middlewares (CRUCIAL: Têm de vir antes das rotas!)
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+    limit: '10mb',
+    verify: (req, res, buf) => {
+        if (req.originalUrl && req.originalUrl.includes('/webhook/resend')) {
+            req.rawBody = buf.toString('utf8');
+        }
+    }
+}));
 app.use(cookieParser());
 app.use(mongoSanitize());
 app.use(securityMiddleware);

@@ -8,6 +8,7 @@ const emailMonitor = require('../services/emailMonitorService');
 const publicRoutes = require('./publicRoutes');
 
 const resend = new Resend(process.env.RESEND_API_KEY);
+const escHtml = (s) => String(s || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
 
 function exigirGestaoOuSecretaria(req, res, next) {
     const tipo = String(req.userTipo || 'Gestor');
@@ -370,6 +371,144 @@ router.post('/sincronizar-matriculas-pendentes', async (req, res) => {
     } catch (e) {
         console.error('Erro ao recuperar matrículas pendentes:', e);
         res.status(500).json({ success: false, error: 'Erro ao sincronizar matrículas pendentes.' });
+    }
+});
+
+// 📧 4.6 Reenviar Contrato + Carnê diretamente de qualquer registro do Cofre de Contratos (inclusive antigos!)
+router.post('/contrato/:contratoId/reenviar', async (req, res) => {
+    try {
+        const database = await connectDB();
+        const contrato = await database.collection('contratos').findOne({
+            ...filtroTenant(req),
+            id: req.params.contratoId
+        });
+        if (!contrato) {
+            return res.status(404).json({ success: false, error: 'Contrato não encontrado no Cofre.' });
+        }
+
+        const novoEmail = String(req.body?.novoEmail || contrato.email || '').trim().toLowerCase();
+        const atualizarCadastro = Boolean(req.body?.atualizarCadastro);
+        if (!novoEmail || !novoEmail.includes('@')) {
+            return res.status(400).json({ success: false, error: 'Informe um endereço de e-mail válido.' });
+        }
+
+        const alunoIdStr = String(contrato.alunoId || '').trim();
+        if (atualizarCadastro && alunoIdStr && novoEmail !== String(contrato.email || '').toLowerCase()) {
+            await database.collection('alunos').updateOne(
+                { id: alunoIdStr },
+                { $set: { email: novoEmail } }
+            );
+        }
+
+        const escolaIdFinal = String(contrato.escolaId || req.escolaId || '').trim();
+        const escola = (escolaIdFinal ? await database.collection('escola').findOne({ escolaId: escolaIdFinal }) : null) || {};
+        const nomeAluno = contrato.nomeAluno || contrato.nome || 'Aluno';
+        const nomeCurso = contrato.planoCurso || contrato.curso || 'selecionado';
+
+        let parcelas = [];
+        if (alunoIdStr) {
+            parcelas = await database.collection('financeiro')
+                .find({ idAluno: alunoIdStr })
+                .sort({ vencimento: 1 })
+                .limit(12)
+                .toArray();
+        }
+        const idCarneRef = parcelas[0]?.idCarne || null;
+
+        const anexosParaEnvio = [];
+        const anexosLog = [];
+        const falhasPdf = [];
+
+        if (publicRoutes.helpers) {
+            const { gerarPdfBuffer, montarHtmlContratoOficial, montarHtmlCarnesOficial } = publicRoutes.helpers;
+            const metaJuridica = {
+                idContrato: contrato.id,
+                hashSha256: contrato.hashSha256 || '',
+                assinaturaAluno: contrato.assinaturaAluno || '',
+                assinaturaAlunoModo: contrato.assinaturaAlunoModo || 'desenho',
+                assinaturaInstituicao: contrato.assinaturaInstituicao || escola.assinaturaInstituicao || '',
+                representanteNome: contrato.representanteNome || escola.representanteNome || '',
+                representanteCargo: contrato.representanteCargo || escola.representanteCargo || '',
+                auditoria: contrato.auditoria || {},
+                dataUTC: contrato.auditoria?.dataUTC || contrato.dataCriacao
+            };
+
+            const htmlContrato = montarHtmlContratoOficial(contrato.conteudoHTML || '', escola, contrato, metaJuridica);
+            const promContrato = gerarPdfBuffer(htmlContrato);
+            const promCarne = parcelas.length > 0
+                ? gerarPdfBuffer(montarHtmlCarnesOficial(parcelas, nomeAluno, escola))
+                : Promise.resolve(null);
+
+            const [r1, r2] = await Promise.allSettled([promContrato, promCarne]);
+
+            if (r1.status === 'fulfilled' && r1.value) {
+                anexosParaEnvio.push({ filename: 'Contrato_Assinado.pdf', content: Buffer.from(r1.value).toString('base64') });
+                anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'anexado', tamanhoBytes: r1.value.length });
+            } else {
+                const msg = r1.reason?.message || 'Erro ao gerar PDF do contrato';
+                falhasPdf.push(`Contrato: ${msg}`);
+                anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'erro', erro: msg });
+            }
+
+            if (parcelas.length > 0) {
+                if (r2.status === 'fulfilled' && r2.value) {
+                    anexosParaEnvio.push({ filename: 'Carnes_Mensalidades.pdf', content: Buffer.from(r2.value).toString('base64') });
+                    anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'anexado', tamanhoBytes: r2.value.length });
+                } else {
+                    const msg = r2.reason?.message || 'Erro ao gerar PDF dos carnês';
+                    falhasPdf.push(`Carnê: ${msg}`);
+                    anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'erro', erro: msg });
+                }
+            }
+        }
+
+        const corpoDoEmail = `
+            <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; line-height: 1.6;">
+                <h2 style="color: #2c3e50;">Olá, ${escHtml(nomeAluno)}! 🎉</h2>
+                <p>Conforme solicitado, estamos reenviando a sua documentação oficial da <b>${escHtml(escola.nome || 'nossa instituição')}</b> referente ao curso <b>${escHtml(nomeCurso)}</b>.</p>
+                <p>Em anexo a este e-mail, encontrará:</p>
+                <ul>
+                    <li><b>O seu Contrato de Matrícula</b> (cópia digital);</li>
+                    ${parcelas.length > 0 ? '<li><b>O seu Carnê de Pagamento</b> (mensalidades).</li>' : ''}
+                </ul>
+                <p>Com os melhores cumprimentos,<br><b>Equipe ${escHtml(escola.nome || 'PTT CURSOS')}</b></p>
+            </div>
+        `;
+
+        const assunto = '📄 Reenvio: Cópia do seu Contrato e Carnês';
+        const remetente = 'Matriculas <contato@sistemaptt.com.br>';
+        const payloadResend = { from: remetente, to: novoEmail, subject: assunto, html: corpoDoEmail };
+        if (anexosParaEnvio.length > 0) payloadResend.attachments = anexosParaEnvio;
+
+        const resp = await resend.emails.send(payloadResend);
+        const falhou = Boolean(resp && resp.error);
+
+        const novoRegistro = await emailMonitor.registrarEnvioEmail({
+            escolaId: escolaIdFinal || 'SISTEMA',
+            resendId: resp?.data?.id || resp?.id || null,
+            tipo: 'reenvio_matricula',
+            tipoLabel: 'Reenvio do Cofre (Contrato + Carnê)',
+            destinatarioNome: nomeAluno,
+            destinatarioEmail: novoEmail,
+            remetente,
+            assunto,
+            htmlEnviado: corpoDoEmail,
+            anexos: anexosLog,
+            status: falhou ? 'falhou' : 'enviado',
+            erroDetalhe: falhou ? (resp.error?.message || JSON.stringify(resp.error)) : (falhasPdf.length > 0 ? falhasPdf.join(' | ') : null),
+            contratoId: contrato.id,
+            alunoId: alunoIdStr || null,
+            idCarne: idCarneRef
+        });
+
+        if (falhou) {
+            return res.status(500).json({ success: false, error: resp.error?.message || 'Falha ao reenviar pelo Resend.' });
+        }
+
+        res.json({ success: true, email: novoRegistro, anexos: anexosLog });
+    } catch (e) {
+        console.error('Erro ao reenviar contrato do Cofre:', e);
+        res.status(500).json({ success: false, error: 'Erro interno ao reenviar os documentos.' });
     }
 });
 
