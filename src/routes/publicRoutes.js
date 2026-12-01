@@ -160,7 +160,7 @@ function montarHtmlCarnesOficial(parcelas, nomeAluno, escola) {
 }
 
 // 🔐 FUNÇÃO DETERMINÍSTICA DE HASH SHA-256 (PROVA DE IMUTABILIDADE)
-function gerarHashContrato({ idContrato, escolaId, nome, cpf, email, planoCurso: nomeCursoOficial, conteudoHTML, assinaturaAluno, dataUTC }) {
+function gerarHashContrato({ idContrato, escolaId, nome, cpf, email, planoCurso, conteudoHTML, assinaturaAluno, dataUTC }) {
     const base = [
         String(idContrato || ''),
         String(escolaId || ''),
@@ -790,56 +790,16 @@ router.post('/receber-matricula', async (req, res) => {
         dadosMatricula.cursoId = cursoIdOficial;
         dadosMatricula.valorMensalidade = valorMensalidade;
 
-        // 2. Gravação do Perfil do Aluno (já com o curso oficial vinculado!)
-        const novoAluno = {
-            ...dadosMatricula,
-            id: idAlunoGerado,
-            curso: nomeCursoOficial,
-            planoCurso: nomeCursoOficial,
-            cursoId: cursoIdOficial,
-            valorMensalidade,
-            status: 'Ativo',
-            dataMatricula: new Date().toISOString()
-        };
-        await database.collection('alunos').insertOne(novoAluno);
-
-        // 3. GERADOR DO CARNÊ AUTOMÁTICO
-        const parcelas = [];
-        const dataAtual = new Date();
-        const diaPagar = parseInt(diaVencimento) || 10;
-        const idLote = Date.now().toString(); 
-        const dataGeracao = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-
-        for (let i = 1; i <= 12; i++) {
-            let dataVenc = new Date(dataAtual.getFullYear(), dataAtual.getMonth() + i, diaPagar);
-            if (dataVenc.getDate() !== diaPagar) dataVenc.setDate(0); 
-            
-            parcelas.push({
-                id: idLote + "_" + i,
-                idCarne: idLote,             
-                escolaId: escolaId,
-                dataGeracao: dataGeracao,
-                idAluno: idAlunoGerado,      
-                alunoNome: nome,             
-                valor: valorMensalidade, 
-                vencimento: dataVenc.toISOString().split('T')[0],
-                status: 'Pendente',
-                descricao: `Mensalidade ${i}/12`, 
-                tipo: 'Receita',
-                dataCriacao: new Date().toISOString()
-            });
-        }
-        await database.collection('financeiro').insertMany(parcelas);
-
-        // 4. Gravação Imutável no Cofre de Contratos (com Assinaturas, Hash SHA-256 e Auditoria)
+        // 2. Prepara Hash SHA-256 e Auditoria ANTES de gravar no banco (evita gravação parcial)
+        const conteudoContratoSeguro = String(conteudoHTML || '<p>Termo de prestação de serviços aceito eletronicamente.</p>');
         const hashSha256 = gerarHashContrato({
             idContrato: idContratoGerado,
             escolaId,
             nome,
             cpf: dadosMatricula.cpf,
             email: emailLimpo,
-            planoCurso,
-            conteudoHTML: conteudoHTML || '',
+            planoCurso: nomeCursoOficial,
+            conteudoHTML: conteudoContratoSeguro,
             assinaturaAluno: assinaturaAlunoLimpa,
             dataUTC: dataServidorUTC
         });
@@ -865,42 +825,88 @@ router.post('/receber-matricula', async (req, res) => {
             auditoria: auditoriaContrato
         };
 
-        if (conteudoHTML) {
-            const dadosLimposContrato = { ...dadosMatricula };
-            delete dadosLimposContrato.codigoOtp;
+        // 3. Gravação do Perfil do Aluno (já com o curso oficial vinculado)
+        const novoAluno = {
+            ...dadosMatricula,
+            id: idAlunoGerado,
+            curso: nomeCursoOficial,
+            planoCurso: nomeCursoOficial,
+            cursoId: cursoIdOficial,
+            valorMensalidade,
+            status: 'Ativo',
+            dataMatricula: dataServidorUTC
+        };
+        await database.collection('alunos').insertOne(novoAluno);
 
-            await database.collection('contratos').insertOne({
-                ...dadosLimposContrato,
-                id: idContratoGerado,
-                alunoId: idAlunoGerado,
-                nomeAluno: nome,
-                enderecoCompleto: `${dadosMatricula.rua || ''}, ${dadosMatricula.numero || ''} - ${dadosMatricula.bairro || ''}, ${dadosMatricula.cidade || ''}`,
-                conteudoHTML: conteudoHTML,
-                assinaturaAluno: assinaturaAlunoLimpa,
-                assinaturaAlunoModo: metaJuridica.assinaturaAlunoModo,
-                assinaturaInstituicao: metaJuridica.assinaturaInstituicao,
-                representanteNome: metaJuridica.representanteNome,
-                representanteCargo: metaJuridica.representanteCargo,
-                hashSha256,
-                auditoria: auditoriaContrato,
-                status: 'Assinado',
+        // 4. GERADOR DO CARNÊ AUTOMÁTICO
+        const parcelas = [];
+        const dataAtual = new Date();
+        const diaPagar = parseInt(diaVencimento) || 10;
+        const idLote = Date.now().toString();
+        const dataGeracao = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+
+        for (let i = 1; i <= 12; i++) {
+            let dataVenc = new Date(dataAtual.getFullYear(), dataAtual.getMonth() + i, diaPagar);
+            if (dataVenc.getDate() !== diaPagar) dataVenc.setDate(0);
+
+            parcelas.push({
+                id: idLote + "_" + i,
+                idCarne: idLote,
+                escolaId: escolaId,
+                dataGeracao: dataGeracao,
+                idAluno: idAlunoGerado,
+                alunoNome: nome,
+                valor: valorMensalidade,
+                vencimento: dataVenc.toISOString().split('T')[0],
+                status: 'Pendente',
+                descricao: `Mensalidade ${i}/12`,
+                tipo: 'Receita',
                 dataCriacao: dataServidorUTC
             });
         }
+        await database.collection('financeiro').insertMany(parcelas);
 
-        // 5. Notificação Interna
+        // 5. Gravação Imutável no Cofre de Contratos
+        const dadosLimposContrato = { ...dadosMatricula };
+        delete dadosLimposContrato.codigoOtp;
+
+        await database.collection('contratos').insertOne({
+            ...dadosLimposContrato,
+            id: idContratoGerado,
+            alunoId: idAlunoGerado,
+            nomeAluno: nome,
+            curso: nomeCursoOficial,
+            planoCurso: nomeCursoOficial,
+            cursoId: cursoIdOficial,
+            valorMensalidade,
+            enderecoCompleto: `${dadosMatricula.rua || ''}, ${dadosMatricula.numero || ''} - ${dadosMatricula.bairro || ''}, ${dadosMatricula.cidade || ''}`,
+            conteudoHTML: conteudoContratoSeguro,
+            assinaturaAluno: assinaturaAlunoLimpa,
+            assinaturaAlunoModo: metaJuridica.assinaturaAlunoModo,
+            assinaturaInstituicao: metaJuridica.assinaturaInstituicao,
+            representanteNome: metaJuridica.representanteNome,
+            representanteCargo: metaJuridica.representanteCargo,
+            hashSha256,
+            auditoria: auditoriaContrato,
+            status: 'Assinado',
+            dataCriacao: dataServidorUTC
+        });
+
+        // 6. Notificação Interna (Sininho)
         await database.collection('notificacoes').insertOne({
             id: "NOTI_" + crypto.randomUUID(),
             escolaId,
+            alunoId: idAlunoGerado,
+            contratoId: idContratoGerado,
             tipo: "matricula",
             titulo: "🎉 Nova Matrícula!",
-            mensagem: `${nome} acabou de se matricular no curso ${planoCurso || 'Não informado'}.`,
+            mensagem: `${nome} acabou de se matricular no curso ${nomeCursoOficial || 'Não informado'}.`,
             lida: false,
-            dataCriacao: new Date().toISOString()
+            dataCriacao: dataServidorUTC
         });
 
         // ====================================================================
-        // 🔥 5.1 GATILHO DE PUSH INSTANTÂNEO PARA O TELEMÓVEL DO GESTOR 🔥
+        // 🔥 6.1 GATILHO DE PUSH INSTANTÂNEO PARA O TELEMÓVEL DO GESTOR 🔥
         // ====================================================================
         try {
             console.log("A disparar notificação push instantânea para a escola...");
@@ -913,7 +919,7 @@ router.post('/receber-matricula', async (req, res) => {
             if (aparelhos.length > 0) {
                 const payloadPush = JSON.stringify({
                     title: '🎉 Nova Matrícula Recebida!',
-                    body: `${nome} acabou de se matricular no curso ${planoCurso || 'selecionado'}.`,
+                    body: `${nome} acabou de se matricular no curso ${nomeCursoOficial || planoCurso || 'selecionado'}.`,
                     url: '/' // Atira o gestor para o painel inicial onde a notificação vermelha estará à espera
                 });
 
@@ -934,7 +940,7 @@ router.post('/receber-matricula', async (req, res) => {
         }
         // ====================================================================
 
-        // 6. GERAÇÃO DOS PDFS E ENVIO DE E-MAIL
+        // 7. GERAÇÃO DOS PDFS E ENVIO DE E-MAIL
         if (email) {
             try {
                 console.log("Iniciando conversão de HTML para PDF via API externa...");
@@ -964,7 +970,7 @@ router.post('/receber-matricula', async (req, res) => {
                     <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; line-height: 1.6;">
                         <h2 style="color: #2c3e50;">Olá, ${nome}! 🎉</h2>
                         <p>É com grande alegria que lhe damos as boas-vindas à <b>${escola.nome || 'nossa instituição'}</b>!</p>
-                        <p>A sua matrícula no curso <b>${planoCurso || 'selecionado'}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
+                        <p>A sua matrícula no curso <b>${nomeCursoOficial || planoCurso || 'selecionado'}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
                         
                         <p>Em anexo a este e-mail, encontrará:</p>
                         <ul>
@@ -1101,7 +1107,8 @@ router.post('/webhook/resend', async (req, res) => {
 router.helpers = {
     gerarPdfBuffer,
     montarHtmlCarnesOficial,
-    montarHtmlContratoOficial
+    montarHtmlContratoOficial,
+    gerarHashContrato
 };
 
 module.exports = router;

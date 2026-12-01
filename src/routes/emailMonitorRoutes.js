@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const connectDB = require('../config/db');
 const { Resend } = require('resend');
 const { filtroTenant } = require('../middlewares/auth');
@@ -209,6 +210,166 @@ router.post('/:id/reenviar', async (req, res) => {
     } catch (e) {
         console.error('Erro ao reenviar e-mail:', e);
         res.status(500).json({ success: false, error: 'Erro interno ao reenviar o e-mail.' });
+    }
+});
+
+// 🔄 4.5 Recuperar matrículas salvas em 'alunos' que ficaram sem contrato no Cofre, sem aviso no Sininho ou sem registro no Monitor
+router.post('/sincronizar-matriculas-pendentes', async (req, res) => {
+    try {
+        const database = await connectDB();
+        const filtro = filtroTenant(req);
+
+        const [alunosComContrato, contratosExistentes, logsExistentes] = await Promise.all([
+            database.collection('alunos').find({
+                ...filtro,
+                conteudoHTML: { $exists: true, $nin: ['', null] }
+            }).toArray(),
+            database.collection('contratos').find(filtro).project({ alunoId: 1, nomeAluno: 1, cpf: 1 }).toArray(),
+            database.collection('logs_emails').find({
+                ...filtro,
+                tipo: { $in: ['boas_vindas_matricula', 'reenvio_matricula'] }
+            }).project({ alunoId: 1, contratoId: 1 }).toArray()
+        ]);
+
+        const alunoIdsComContrato = new Set(contratosExistentes.map(c => String(c.alunoId || '')).filter(Boolean));
+        const alunoIdsComEmail = new Set(logsExistentes.map(l => String(l.alunoId || '')).filter(Boolean));
+
+        let recuperados = 0;
+
+        for (const aluno of alunosComContrato) {
+            const alunoIdStr = String(aluno.id || '').trim();
+            if (!alunoIdStr || alunoIdsComContrato.has(alunoIdStr)) continue;
+
+            const escId = String(aluno.escolaId || req.escolaId || '').trim();
+            const escola = (escId ? await database.collection('escola').findOne({ escolaId: escId }) : null) || {};
+            const dataRefUTC = aluno.dataMatricula || aluno.dataCriacao || new Date().toISOString();
+            const dataBr = new Date(dataRefUTC).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+            const idContratoGerado = 'CONT_' + crypto.randomUUID();
+            const nomeCurso = aluno.planoCurso || aluno.curso || 'Não informado';
+            const emailLimpo = String(aluno.email || '').trim().toLowerCase();
+            const assinaturaAluno = typeof aluno.assinaturaAluno === 'string' ? aluno.assinaturaAluno : '';
+
+            const hashSha256 = publicRoutes.helpers?.gerarHashContrato
+                ? publicRoutes.helpers.gerarHashContrato({
+                    idContrato: idContratoGerado,
+                    escolaId: escId,
+                    nome: aluno.nome,
+                    cpf: aluno.cpf,
+                    email: emailLimpo,
+                    planoCurso: nomeCurso,
+                    conteudoHTML: aluno.conteudoHTML,
+                    assinaturaAluno,
+                    dataUTC: dataRefUTC
+                })
+                : crypto.createHash('sha256').update(`${idContratoGerado}|${alunoIdStr}|${dataRefUTC}`).digest('hex');
+
+            const auditoriaContrato = {
+                ip: 'Recuperado do registro de matrícula',
+                userAgent: 'Sincronização interna',
+                fusoCliente: String(aluno.fusoHorario || 'America/Sao_Paulo'),
+                dataUTC: dataRefUTC,
+                dataBrasilia: dataBr,
+                otpVerificado: true,
+                emailVerificado: emailLimpo
+            };
+
+            const dadosLimpos = { ...aluno };
+            delete dadosLimpos._id;
+            delete dadosLimpos.codigoOtp;
+
+            // 1. Grava no Cofre de Contratos
+            await database.collection('contratos').insertOne({
+                ...dadosLimpos,
+                id: idContratoGerado,
+                escolaId: escId,
+                alunoId: alunoIdStr,
+                nomeAluno: aluno.nome || 'Aluno',
+                curso: nomeCurso,
+                planoCurso: nomeCurso,
+                enderecoCompleto: `${aluno.rua || ''}, ${aluno.numero || ''} - ${aluno.bairro || ''}, ${aluno.cidade || ''}`,
+                conteudoHTML: aluno.conteudoHTML,
+                assinaturaAluno,
+                assinaturaAlunoModo: aluno.assinaturaAlunoModo || 'desenho',
+                assinaturaInstituicao: escola.assinaturaInstituicao || '',
+                representanteNome: escola.representanteNome || '',
+                representanteCargo: escola.representanteCargo || '',
+                hashSha256,
+                auditoria: auditoriaContrato,
+                status: 'Assinado',
+                dataCriacao: dataRefUTC
+            });
+
+            // 2. Cria a notificação faltante no Sininho
+            await database.collection('notificacoes').insertOne({
+                id: 'NOTI_' + crypto.randomUUID(),
+                escolaId: escId,
+                alunoId: alunoIdStr,
+                contratoId: idContratoGerado,
+                tipo: 'matricula',
+                titulo: '🎉 Nova Matrícula!',
+                mensagem: `${aluno.nome || 'Um aluno'} acabou de se matricular no curso ${nomeCurso}.`,
+                lida: false,
+                dataCriacao: dataRefUTC
+            });
+
+            // 3. Disponibiliza no Monitor de E-mails pronto para 1 clique em "🔁 Reenviar" (com Contrato + Carnê em PDF)
+            if (emailLimpo && !alunoIdsComEmail.has(alunoIdStr)) {
+                const parcelaRef = await database.collection('financeiro').findOne({ idAluno: alunoIdStr });
+                const corpoDoEmail = `
+                    <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; line-height: 1.6;">
+                        <h2 style="color: #2c3e50;">Olá, ${aluno.nome || 'Aluno'}! 🎉</h2>
+                        <p>É com grande alegria que lhe damos as boas-vindas à <b>${escola.nome || 'nossa instituição'}</b>!</p>
+                        <p>A sua matrícula no curso <b>${nomeCurso}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
+                        <p>Em anexo a este e-mail, encontrará:</p>
+                        <ul>
+                            <li><b>O seu Contrato de Matrícula</b> (cópia digital);</li>
+                            <li><b>O seu Carnê de Pagamento</b> (com a(s) mensalidade(s)).</li>
+                        </ul>
+                        <div style="background-color: #f4f6f7; border-left: 4px solid #27ae60; padding: 15px; margin: 20px 0;">
+                            <b>📱 Atenção ao seu WhatsApp!</b><br>
+                            Fique de olho no seu celular. Muito em breve, a nossa equipe entrará em contato para lhe passar novas informações e tirar qualquer dúvida que você possa ter!
+                        </div>
+                        <p>Com os melhores cumprimentos,<br><b>Equipe ${escola.nome || 'PTT CURSOS'}</b></p>
+                    </div>
+                `;
+
+                await database.collection('logs_emails').insertOne({
+                    id: 'MAIL_' + crypto.randomUUID(),
+                    escolaId: escId,
+                    resendId: null,
+                    tipo: 'boas_vindas_matricula',
+                    tipoLabel: 'Matrícula (Contrato + Carnê)',
+                    destinatarioNome: aluno.nome || 'Aluno',
+                    destinatarioEmail: emailLimpo,
+                    remetente: 'Matriculas <contato@sistemaptt.com.br>',
+                    assunto: '🎉 Bem-vindo(a)! O seu Contrato e Carnês estão aqui',
+                    htmlEnviado: corpoDoEmail,
+                    anexos: [],
+                    status: 'falhou',
+                    erroDetalhe: 'Matrícula recuperada no Cofre — clique em "Reenviar" para disparar Contrato + Carnês em PDF.',
+                    contratoId: idContratoGerado,
+                    alunoId: alunoIdStr,
+                    idCarne: parcelaRef?.idCarne || null,
+                    notificacaoFalhaEnviada: true,
+                    historicoEventos: [{
+                        status: 'falhou',
+                        descricao: 'Envio interrompido antes da correção. Pronto para reenvio com PDFs.',
+                        dataUTC: new Date().toISOString(),
+                        dataBrasilia: new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
+                    }],
+                    criadoEm: dataRefUTC,
+                    atualizadoEm: new Date().toISOString(),
+                    dataBrasilia: dataBr
+                });
+            }
+
+            recuperados++;
+        }
+
+        res.json({ success: true, recuperados });
+    } catch (e) {
+        console.error('Erro ao recuperar matrículas pendentes:', e);
+        res.status(500).json({ success: false, error: 'Erro ao sincronizar matrículas pendentes.' });
     }
 });
 
