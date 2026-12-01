@@ -172,7 +172,7 @@ function gerarHashContrato({ idContrato, escolaId, nome, cpf, email, planoCurso,
         String(idContrato || ''),
         String(escolaId || ''),
         String(nome || '').trim().toUpperCase(),
-        String(cpf || '').replace(/\D/g, ''),
+        String(cpf || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase(),
         String(email || '').trim().toLowerCase(),
         String(planoCurso || '').trim(),
         String(conteudoHTML || ''),
@@ -183,9 +183,15 @@ function gerarHashContrato({ idContrato, escolaId, nome, cpf, email, planoCurso,
 }
 
 function mascararCPF(cpf) {
-    const dig = String(cpf || '').replace(/\D/g, '');
-    if (dig.length === 11) return `***.${dig.slice(3, 6)}.${dig.slice(6, 9)}-**`;
-    return dig ? '***' + dig.slice(-3) : 'Não informado';
+    const raw = String(cpf || '').trim();
+    if (!raw) return 'Não informado';
+    const soDigitos = raw.replace(/\D/g, '');
+    const temLetras = /[a-zA-Z]/.test(raw);
+    if (!temLetras && soDigitos.length === 11) {
+        return `***.${soDigitos.slice(3, 6)}.${soDigitos.slice(6, 9)}-**`;
+    }
+    const alfanum = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    return alfanum.length >= 4 ? '***' + alfanum.slice(-4) : '***';
 }
 
 function mascararEmail(email) {
@@ -220,12 +226,15 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
 
     const dataNascimentoF = dados.nascimento ? escHtml(String(dados.nascimento).split('-').reverse().join('/')) : 'Não informado';
     const telefone = escHtml(dados.telefone || dados.whatsapp || dados.celular || 'Não informado');
+    const paisInformado = String(dados.pais || 'Brasil').trim() || 'Brasil';
+    const ehExterior = paisInformado.toLowerCase() !== 'brasil';
     const cidadeUf = [dados.cidade, dados.estado].map(v => String(v || '').trim()).filter(Boolean).join('/');
     const partesEnd = [
         `${dados.rua || ''}${dados.numero ? ', Nº ' + dados.numero : ''}${dados.complemento ? ' - ' + dados.complemento : ''}`.trim(),
-        dados.bairro ? `Bairro: ${dados.bairro}` : '',
+        dados.bairro ? `${ehExterior ? 'Distrito/Bairro' : 'Bairro'}: ${dados.bairro}` : '',
         cidadeUf,
-        dados.cep ? `CEP: ${dados.cep}` : ''
+        paisInformado,
+        dados.cep ? `${ehExterior ? 'Código Postal' : 'CEP'}: ${dados.cep}` : ''
     ].filter(Boolean);
     const enderecoCompletoPdf = escHtml(partesEnd.join(' • ') || 'Não informado');
 
@@ -303,7 +312,7 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                         <div class="linha-dado"><span class="label">E-mail</span><span class="valor">${escHtml(dados.email || 'Não informado')}</span></div>
                     </div>
                     <div class="grid-2">
-                        <div class="linha-dado"><span class="label">CPF</span><span class="valor">${escHtml(dados.cpf || 'Não informado')}</span></div>
+                        <div class="linha-dado"><span class="label">${ehExterior ? 'Documento (Passaporte / ID)' : 'CPF'}</span><span class="valor">${escHtml(dados.cpf || 'Não informado')}</span></div>
                         <div class="linha-dado"><span class="label">RG</span><span class="valor">${escHtml(dados.rg || 'Não informado')}</span></div>
                     </div>
                     <div class="grid-2">
@@ -899,7 +908,12 @@ router.post('/receber-matricula', async (req, res) => {
             planoCurso: nomeCursoOficial,
             cursoId: cursoIdOficial,
             valorMensalidade,
-            enderecoCompleto: `${dadosMatricula.rua || ''}, ${dadosMatricula.numero || ''} - ${dadosMatricula.bairro || ''}, ${dadosMatricula.cidade || ''}`,
+            enderecoCompleto: [
+                `${dadosMatricula.rua || ''}${dadosMatricula.numero ? ', Nº ' + dadosMatricula.numero : ''}`.trim(),
+                dadosMatricula.bairro || '',
+                [dadosMatricula.cidade, dadosMatricula.estado].filter(Boolean).join('/'),
+                dadosMatricula.pais || 'Brasil'
+            ].filter(Boolean).join(' - '),
             conteudoHTML: conteudoContratoSeguro,
             assinaturaAluno: assinaturaAlunoLimpa,
             assinaturaAlunoModo: metaJuridica.assinaturaAlunoModo,
