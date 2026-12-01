@@ -498,6 +498,73 @@ router.post('/videos', verificarToken, async (req, res) => {
     }
 });
 
+router.put('/videos/:id', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const podeEditar = await verificarSeEhProfessorOuGestor(db, req);
+        if (!podeEditar) return res.status(403).json({ error: 'Apenas Professores e Gestores podem editar vídeo-aulas.' });
+
+        const escolaId = obterEscolaIdSeguro(req);
+        const videoId = req.params.id;
+        const existente = await db.collection('workspace_video_aulas').findOne({ id: videoId, escolaId });
+        if (!existente) return res.status(404).json({ error: 'Vídeo-aula não encontrada.' });
+
+        const b = req.body || {};
+        const tituloLimpo = String(b.titulo || '').trim();
+        if (!tituloLimpo) return res.status(400).json({ error: 'O título da aula é obrigatório.' });
+
+        const assuntoLimpo = String(b.assunto || existente.assunto || 'Aulas Gerais').trim();
+        const assuntoSlug = gerarSlugAssunto(assuntoLimpo);
+        const ordemParsed = parseInt(b.ordem, 10);
+        const ordemFinal = (!isNaN(ordemParsed) && ordemParsed >= 1) ? ordemParsed : (existente.ordem || 1);
+
+        const camposAtualizados = {
+            titulo: tituloLimpo,
+            descricao: b.descricao !== undefined ? String(b.descricao).trim() : (existente.descricao || ''),
+            assunto: assuntoLimpo,
+            assuntoSlug: assuntoSlug,
+            ordem: ordemFinal,
+            destino: b.destino || existente.destino || 'global',
+            destinoNome: b.destinoNome || existente.destinoNome || 'Todas as Turmas',
+            atualizadoEm: new Date().toISOString()
+        };
+
+        if (b.urlVideo && String(b.urlVideo).trim()) {
+            camposAtualizados.urlVideo = String(b.urlVideo).trim();
+            if (b.miniatura !== undefined) camposAtualizados.miniatura = b.miniatura;
+            if (b.duracaoSegundos !== undefined && Number(b.duracaoSegundos) > 0) {
+                camposAtualizados.duracaoSegundos = Number(b.duracaoSegundos);
+            }
+        }
+
+        await db.collection('workspace_video_aulas').updateOne(
+            { id: videoId, escolaId },
+            { $set: camposAtualizados }
+        );
+
+        const videoAtualizado = { ...existente, ...camposAtualizados };
+
+        if (global.workspaceStream) {
+            global.workspaceStream.emit('evento_realtime', {
+                type: 'VIDEO_AULA_NOVA',
+                atualizado: true,
+                video: {
+                    id: videoAtualizado.id,
+                    titulo: videoAtualizado.titulo,
+                    assunto: videoAtualizado.assunto,
+                    destino: videoAtualizado.destino,
+                    destinoNome: videoAtualizado.destinoNome
+                },
+                escolaId: escolaId
+            });
+        }
+
+        res.status(200).json({ success: true, video: videoAtualizado });
+    } catch (error) {
+        res.status(500).json({ error: 'Erro ao atualizar a vídeo-aula.' });
+    }
+});
+
 router.delete('/videos/:id', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
