@@ -555,6 +555,57 @@ router.post('/enviar-codigo-contrato', async (req, res) => {
     }
 });
 
+// ============================================================================
+// ✅ VALIDAÇÃO INSTANTÂNEA DO CÓDIGO OTP (RECONHECE O E-MAIL NA HORA E ESTENDE PRAZO)
+// ============================================================================
+router.post('/validar-codigo-contrato', async (req, res) => {
+    try {
+        const database = await connectDB();
+        const { escolaId, email, codigo } = req.body || {};
+        const emailLimpo = String(email || '').trim().toLowerCase();
+        const codigoLimpo = String(codigo || '').replace(/\D/g, '').trim();
+
+        if (!emailLimpo || !emailLimpo.includes('@')) {
+            return res.status(400).json({ success: false, error: 'E-mail inválido.' });
+        }
+        if (codigoLimpo.length !== 6) {
+            return res.status(400).json({ success: false, error: 'Digite os 6 dígitos do código enviado para o seu e-mail.' });
+        }
+
+        const regOtp = await database.collection('otp_contratos').findOne({
+            email: emailLimpo,
+            escolaId: String(escolaId || ''),
+            codigo: codigoLimpo,
+            usado: false
+        });
+
+        if (!regOtp) {
+            return res.status(400).json({ success: false, error: 'Código incorreto. Confira os 6 dígitos no seu e-mail ou peça um novo código.' });
+        }
+
+        if (new Date(regOtp.expiraEm).getTime() < Date.now()) {
+            return res.status(400).json({ success: false, error: 'Este código expirou. Clique em "Reenviar Código" para receber um novo.' });
+        }
+
+        // Marca como pré-validado e estende o prazo para 30 min para o aluno assinar e enviar com calma
+        await database.collection('otp_contratos').updateOne(
+            { _id: regOtp._id },
+            {
+                $set: {
+                    preValidado: true,
+                    preValidadoEm: new Date(),
+                    expiraEm: new Date(Date.now() + 30 * 60 * 1000)
+                }
+            }
+        );
+
+        res.json({ success: true, message: 'E-mail confirmado com sucesso!' });
+    } catch (error) {
+        console.error('Erro em /validar-codigo-contrato:', error);
+        res.status(500).json({ success: false, error: 'Erro interno ao validar o código.' });
+    }
+});
+
 // 🕵️ AUXILIAR: Interpreta User-Agent de forma legível (SO + Navegador)
 function parseUserAgentResumo(ua = '') {
     const s = String(ua || '');
