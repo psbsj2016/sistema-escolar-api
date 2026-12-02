@@ -324,7 +324,7 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
                         <span class="valor">${enderecoCompletoPdf}</span>
                     </div>
                     <div class="grid-2" style="margin-top: 12px;">
-                        <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${escHtml(dados.planoCurso || 'Não informado')}${dados.valorMensalidade !== undefined && dados.valorMensalidade !== null && !isNaN(Number(dados.valorMensalidade)) ? ' — R$ ' + Number(dados.valorMensalidade).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '/mês' : ''}</span></div>
+                        <div class="linha-dado"><span class="label">Curso / Plano Contratado</span><span class="valor" style="color: #27ae60;">${(() => { const dNum = parseInt(dados.duracaoMeses, 10); const dTxt = Number.isFinite(dNum) && dNum >= 1 ? (dNum === 1 ? ' (1 mês • Parcela Única)' : ` (${dNum} meses)`) : ''; const suf = dNum === 1 ? ' (valor único)' : '/mês'; const vTxt = (dados.valorMensalidade !== undefined && dados.valorMensalidade !== null && !isNaN(Number(dados.valorMensalidade))) ? ` — R$ ${Number(dados.valorMensalidade).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${suf}` : ''; return `${escHtml(dados.planoCurso || 'Não informado')}${dTxt}${vTxt}`; })()}</span></div>
                         <div class="linha-dado"><span class="label">Dia de Vencimento</span><span class="valor">Todo dia ${dados.diaVencimento || '10'}</span></div>
                     </div>
                         <div class="grid-2" style="margin-top: 12px;">
@@ -383,6 +383,28 @@ function montarHtmlContratoOficial(conteudoHTML, escola, dados, metaJuridica = {
 // ============================================================================
 // 🌐 ROTAS DA API
 // ============================================================================
+function extrairDuracaoMesesCurso(cursoObj = null, textoExtra = '') {
+    const direto = parseInt(cursoObj?.duracaoMeses ?? cursoObj?.parcelas ?? cursoObj?.meses, 10);
+    if (Number.isFinite(direto) && direto >= 1 && direto <= 60) return direto;
+
+    const textoAnalise = `${cursoObj?.carga || ''} ${cursoObj?.nome || ''} ${textoExtra || ''}`
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+    const matchMeses = textoAnalise.match(/\b(\d{1,2})\s*mes(?:es)?\b/);
+    if (matchMeses) {
+        const m = parseInt(matchMeses[1], 10);
+        if (m >= 1 && m <= 60) return m;
+    }
+
+    const matchAnos = textoAnalise.match(/\b(\d)\s*ano(?:s)?\b/);
+    if (matchAnos) {
+        const a = parseInt(matchAnos[1], 10) * 12;
+        if (a >= 12 && a <= 60) return a;
+    }
+
+    if (/parcela\s*unica|pagamento\s*unico|valor\s*unico/.test(textoAnalise)) return 1;
+    return 12;
+}
 
 // 🔎 AUXILIARES: Busca unificada de cursos (escolaId + donoId) e leitura segura de valor
 function parseValorCurso(val) {
@@ -443,10 +465,12 @@ async function obterCursosDaEscolaPublico(database, escolaId, escolaDoc = null) 
 
     return cursosBrutos.map(c => {
         const valorNum = parseValorCurso(c.valor);
+        const duracaoMeses = extrairDuracaoMesesCurso(c);
         return {
             id: String(c.id || c._id || ''),
             nome: String(c.nome || '').trim(),
             carga: c.carga || '',
+            duracaoMeses,
             valor: Number.isFinite(valorNum) ? valorNum : 0
         };
     }).filter(c => c.nome);
@@ -870,6 +894,8 @@ router.post('/receber-matricula', async (req, res) => {
         dadosMatricula.planoCurso = nomeCursoOficial;
         dadosMatricula.cursoId = cursoIdOficial;
         dadosMatricula.valorMensalidade = valorMensalidade;
+        const duracaoMeses = extrairDuracaoMesesCurso(cursoEncontrado, nomeCursoOficial);
+        dadosMatricula.duracaoMeses = duracaoMeses;
 
         // 2. Prepara Hash SHA-256 e Auditoria ANTES de gravar no banco (evita gravação parcial)
         const conteudoContratoSeguro = String(conteudoHTML || '<p>Termo de prestação de serviços aceito eletronicamente.</p>');
@@ -926,9 +952,13 @@ router.post('/receber-matricula', async (req, res) => {
         const idLote = Date.now().toString();
         const dataGeracao = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 
-        for (let i = 1; i <= 12; i++) {
+        for (let i = 1; i <= duracaoMeses; i++) {
             let dataVenc = new Date(dataAtual.getFullYear(), dataAtual.getMonth() + i, diaPagar);
             if (dataVenc.getDate() !== diaPagar) dataVenc.setDate(0);
+
+            const descParcela = duracaoMeses === 1
+                ? 'Parcela Única (1/1)'
+                : `Mensalidade ${i}/${duracaoMeses}`;
 
             parcelas.push({
                 id: idLote + "_" + i,
@@ -940,7 +970,7 @@ router.post('/receber-matricula', async (req, res) => {
                 valor: valorMensalidade,
                 vencimento: dataVenc.toISOString().split('T')[0],
                 status: 'Pendente',
-                descricao: `Mensalidade ${i}/12`,
+                descricao: descParcela,
                 tipo: 'Receita',
                 dataCriacao: dataServidorUTC
             });
@@ -1083,7 +1113,7 @@ router.post('/receber-matricula', async (req, res) => {
                         <p>Em anexo a este e-mail, encontrará:</p>
                         <ul>
                             <li><b>O seu Contrato de Matrícula</b> (cópia digital);</li>
-                            <li><b>O seu Carnê de Pagamento</b> (com a(s) mensalidade(s)).</li>
+                            <li><b>O seu Carnê de Pagamento</b> (${duracaoMeses === 1 ? 'parcela única — 1/1' : `${duracaoMeses} mensalidades`}).</li>
                         </ul>
 
                         <div style="background-color: #f4f6f7; border-left: 4px solid #27ae60; padding: 15px; margin: 20px 0;">

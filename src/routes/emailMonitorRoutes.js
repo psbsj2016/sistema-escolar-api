@@ -155,7 +155,23 @@ router.post('/:id/reenviar', async (req, res) => {
                         parcelas = await database.collection('financeiro').find({ idCarne: item.idCarne }).sort({ vencimento: 1 }).toArray();
                     }
                     if (parcelas.length === 0 && item.alunoId) {
-                        parcelas = await database.collection('financeiro').find({ idAluno: item.alunoId }).sort({ vencimento: 1 }).limit(12).toArray();
+                        const ultimaParc = await database.collection('financeiro')
+                            .find({ idAluno: item.alunoId })
+                            .sort({ dataCriacao: -1, vencimento: 1 })
+                            .limit(1)
+                            .toArray();
+                        if (ultimaParc[0]?.idCarne) {
+                            parcelas = await database.collection('financeiro')
+                                .find({ idCarne: ultimaParc[0].idCarne })
+                                .sort({ vencimento: 1 })
+                                .toArray();
+                        } else {
+                            parcelas = await database.collection('financeiro')
+                                .find({ idAluno: item.alunoId })
+                                .sort({ vencimento: 1 })
+                                .limit(60)
+                                .toArray();
+                        }
                     }
                     if (parcelas.length > 0) {
                         const htmlCarne = montarHtmlCarnesOficial(parcelas, contrato.nomeAluno || contrato.nome || item.destinatarioNome, escola);
@@ -407,11 +423,23 @@ router.post('/contrato/:contratoId/reenviar', async (req, res) => {
 
         let parcelas = [];
         if (alunoIdStr) {
-            parcelas = await database.collection('financeiro')
+            const ultimaParc = await database.collection('financeiro')
                 .find({ idAluno: alunoIdStr })
-                .sort({ vencimento: 1 })
-                .limit(12)
+                .sort({ dataCriacao: -1, vencimento: 1 })
+                .limit(1)
                 .toArray();
+            if (ultimaParc[0]?.idCarne) {
+                parcelas = await database.collection('financeiro')
+                    .find({ idCarne: ultimaParc[0].idCarne })
+                    .sort({ vencimento: 1 })
+                    .toArray();
+            } else {
+                parcelas = await database.collection('financeiro')
+                    .find({ idAluno: alunoIdStr })
+                    .sort({ vencimento: 1 })
+                    .limit(60)
+                    .toArray();
+            }
         }
         const idCarneRef = parcelas[0]?.idCarne || null;
 
