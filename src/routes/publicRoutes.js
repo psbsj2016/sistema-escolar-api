@@ -467,6 +467,7 @@ router.get('/escola/:id', async (req, res) => {
         res.json({
             escolaId: escola.escolaId,
             nomeEscola: escola.nome || '',
+            whatsappEscola: escola.whatsapp || escola.telefone || '',
             logoUrl: logoOficial,
             corSecundaria: corSec,
             configMatricula: escola.configMatricula || null,
