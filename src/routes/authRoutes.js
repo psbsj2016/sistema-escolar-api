@@ -4,6 +4,7 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const connectDB = require('../config/db');
+const { verifyJWT } = require('../middlewares/auth');
 const { Resend } = require('resend');
 const {
     generateRegistrationOptions,
@@ -82,6 +83,9 @@ router.post('/validar-cadastro', async (req, res) => {
         const pinGuardado = ativacao && ativacao.pinAtivacao ? String(ativacao.pinAtivacao).trim().toUpperCase() : '';
         if (!ativacao || !pinGuardado || pinGuardado !== pinLimpo || String(ativacao.codigoValidacao) !== String(codigo).trim()) {
             return res.status(401).json({ error: 'Código ou PIN inválidos ou expirados.' });
+        }
+        if (ativacao.expiracaoCodigo && new Date(ativacao.expiracaoCodigo).getTime() < Date.now()) {
+            return res.status(401).json({ error: 'O código de verificação expirou. Solicite um novo código.' });
         }
 
         // Verifica se a escola já existia para manter o mesmo escolaId, ou gera um novo
@@ -177,7 +181,11 @@ router.post('/login', async (req, res) => {
         await database.collection('usuarios').updateOne({ id: user.id }, { $set: { escolaId: escolaIdFinal } });
     } else if (!escolaIdFinal) { escolaIdFinal = user.id; }
 
-    const token = jwt.sign({ id: user.id, tipo: user.tipo, escolaId: escolaIdFinal }, JWT_SECRET, { expiresIn: '12h' });
+    const token = jwt.sign(
+        { id: user.id, nome: user.nome || user.login, login: user.login, tipo: user.tipo, escolaId: escolaIdFinal },
+        JWT_SECRET,
+        { expiresIn: '12h' }
+    );
 
     res.cookie('token_acesso', token, { 
         httpOnly: true, 
@@ -222,7 +230,8 @@ router.post('/recuperar-senha', async (req, res) => {
     
     email = email.toLowerCase().trim();
     const database = await connectDB();
-    const user = await database.collection('usuarios').findOne({ $or: [{ login: email }, { email }] });
+    const rxEmail = new RegExp(`^${escapeRegex(email)}$`, 'i');
+    const user = await database.collection('usuarios').findOne({ $or: [{ login: rxEmail }, { email: rxEmail }] });
 
     if (!user || (user.status && user.status.toLowerCase() === 'inativo')) return res.status(200).json({ success: true, message: "Link enviado." });
 
@@ -300,32 +309,30 @@ const getOriginInfo = (req) => {
     return { expectedOrigin: origin, rpID: new URL(origin).hostname };
 };
 
-router.post('/biometria/remover', async (req, res) => {
+// 🔒 Gestão biométrica exige sessão autenticada (verifyJWT) e só atua sobre o próprio usuário
+router.post('/biometria/remover', verifyJWT, async (req, res) => {
     try {
-        const { login } = req.body;
         const database = await connectDB();
-        const user = await database.collection('usuarios').findOne({ login: login });
+        const user = await database.collection('usuarios').findOne({ id: req.userId, escolaId: req.escolaId });
         if (user) {
             await database.collection('biometria').deleteMany({ userId: user.id });
             await database.collection('usuarios').updateOne({ id: user.id }, { $unset: { currentChallenge: "" } });
         }
         res.json({ success: true });
-    } catch (error) { res.status(500).json({ error: 'Erro ao remover' }); }
+    } catch (error) { res.status(500).json({ error: 'Erro ao remover biometria.' }); }
 });
 
-router.post('/biometria/gerar-registo', async (req, res) => {
+router.post('/biometria/gerar-registo', verifyJWT, async (req, res) => {
     try {
-        const { login } = req.body;
         const { rpID } = getOriginInfo(req);
-        
         const database = await connectDB();
-        const user = await database.collection('usuarios').findOne({ login: login });
+        const user = await database.collection('usuarios').findOne({ id: req.userId, escolaId: req.escolaId });
         if (!user) return res.status(404).json({ error: 'Utilizador não encontrado.' });
 
         const options = await generateRegistrationOptions({
             rpName,
             rpID,
-            userID: new Uint8Array(Buffer.from(user.id, 'utf8')), 
+            userID: new Uint8Array(Buffer.from(user.id, 'utf8')),
             userName: user.login,
             authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required' },
         });
@@ -338,13 +345,13 @@ router.post('/biometria/gerar-registo', async (req, res) => {
     }
 });
 
-router.post('/biometria/verificar-registo', async (req, res) => {
+router.post('/biometria/verificar-registo', verifyJWT, async (req, res) => {
     try {
-        const { login, respostaBio } = req.body;
+        const { respostaBio } = req.body;
         const { expectedOrigin, rpID } = getOriginInfo(req);
-        
+
         const database = await connectDB();
-        const user = await database.collection('usuarios').findOne({ login: login });
+        const user = await database.collection('usuarios').findOne({ id: req.userId, escolaId: req.escolaId });
         if (!user || !user.currentChallenge) return res.status(400).json({ error: 'Registo inválido.' });
 
         const verification = await verifyRegistrationResponse({
@@ -384,13 +391,13 @@ router.post('/biometria/gerar-login', async (req, res) => {
     try {
         const { login } = req.body;
         const { rpID } = getOriginInfo(req);
-        
+
         const database = await connectDB();
-        const user = await database.collection('usuarios').findOne({ login: login });
+        const user = await database.collection('usuarios').findOne({ login: new RegExp(`^${escapeRegex(String(login || '').trim())}$`, 'i') });
         if (!user) return res.status(404).json({ error: 'Utilizador não encontrado.' });
 
         const userPasskeys = await database.collection('biometria').find({ userId: user.id }).toArray();
-        const validPasskeys = userPasskeys.filter(p => p.credentialID); 
+        const validPasskeys = userPasskeys.filter(p => p.credentialID);
         if (validPasskeys.length === 0) return res.status(400).json({ error: 'Nenhuma biometria registada.' });
 
         const options = await generateAuthenticationOptions({
@@ -411,15 +418,19 @@ router.post('/biometria/gerar-login', async (req, res) => {
 
 router.post('/biometria/verificar-login', async (req, res) => {
     try {
-        const { login, respostaBio } = req.body;
+        const { login, respostaBio, sistema } = req.body;
         const { expectedOrigin, rpID } = getOriginInfo(req);
-        
+
         const database = await connectDB();
-        const user = await database.collection('usuarios').findOne({ login: login });
+        const user = await database.collection('usuarios').findOne({ login: new RegExp(`^${escapeRegex(String(login || '').trim())}$`, 'i') });
         if (!user || !user.currentChallenge) return res.status(400).json({ error: 'Login inválido.' });
 
+        // 🛑 RBAC: Impede alunos de entrarem no painel administrativo via biometria
+        if (user.tipo === 'Aluno' && sistema !== 'workspace') {
+            return res.status(403).json({ error: 'Acesso negado. Faça login através do Portal do Aluno.' });
+        }
+
         const passkey = await database.collection('biometria').findOne({ userId: user.id, credentialID: respostaBio.id });
-        
         if (!passkey || !passkey.credentialPublicKey) {
             return res.status(400).json({ error: 'Biometria corrompida. Faça login com senha e configure novamente.' });
         }
@@ -440,23 +451,35 @@ router.post('/biometria/verificar-login', async (req, res) => {
             await database.collection('biometria').updateOne({ _id: passkey._id }, { $set: { counter: verification.authenticationInfo.newCounter } });
             await database.collection('usuarios').updateOne({ id: user.id }, { $unset: { currentChallenge: "" } });
 
-            let escolaIdFinal = user.escolaId;
-            const escolaVinculada = await database.collection('escola').findOne({ $or: [{ escolaId: user.escolaId }, { email: new RegExp(`^${escapeRegex(user.login)}$`, 'i') }, { donoId: user.id }] });
-            if (escolaVinculada && escolaVinculada.escolaId) escolaIdFinal = escolaVinculada.escolaId;
-            else if (!escolaIdFinal) escolaIdFinal = user.id;
-
-            const token = jwt.sign({ id: user.id, tipo: user.tipo, escolaId: escolaIdFinal }, process.env.JWT_SECRET, { expiresIn: '12h' });
-            res.cookie('token_acesso', token, { httpOnly: true, secure: isProduction, sameSite: 'lax', maxAge: 12*60*60*1000, path: '/' });
-
             let dadosExtras = {};
-            if (user.tipo === 'Aluno' && user.alunoRefId) {
-                const alunoMatriculado = await database.collection('alunos').findOne({ id: user.alunoRefId });
+            if (user.tipo === 'Aluno') {
+                const alunoMatriculado = user.alunoRefId
+                    ? await database.collection('alunos').findOne({ id: String(user.alunoRefId) })
+                    : await database.collection('alunos').findOne({ login: new RegExp(`^${escapeRegex(user.login)}$`, 'i') });
+
                 if (alunoMatriculado) {
+                    const st = String(alunoMatriculado.status || 'Ativo').trim().toLowerCase();
+                    if (st.includes('cancel') || st.includes('tranc') || st.includes('exclu') || st.includes('inativ') || st.includes('desist')) {
+                        res.clearCookie('token_acesso', { path: '/' });
+                        return res.status(403).json({ error: 'A sua matrícula encontra-se inativa ou cancelada. Entre em contacto com a secretaria.' });
+                    }
                     dadosExtras.turma = alunoMatriculado.turma;
                     if (alunoMatriculado.turmas) dadosExtras.turmas = alunoMatriculado.turmas;
                     if (alunoMatriculado.curso) dadosExtras.curso = alunoMatriculado.curso;
                 }
             }
+
+            let escolaIdFinal = user.escolaId;
+            const escolaVinculada = await database.collection('escola').findOne({ $or: [{ escolaId: user.escolaId }, { email: new RegExp(`^${escapeRegex(user.login)}$`, 'i') }, { donoId: user.id }] });
+            if (escolaVinculada && escolaVinculada.escolaId) escolaIdFinal = escolaVinculada.escolaId;
+            else if (!escolaIdFinal) escolaIdFinal = user.id;
+
+            const token = jwt.sign(
+                { id: user.id, nome: user.nome || user.login, login: user.login, tipo: user.tipo, escolaId: escolaIdFinal },
+                JWT_SECRET,
+                { expiresIn: '12h' }
+            );
+            res.cookie('token_acesso', token, { httpOnly: true, secure: isProduction, sameSite: 'lax', maxAge: 12 * 60 * 60 * 1000, path: '/' });
 
             return res.json({ success: true, usuario: { ...user, ...dadosExtras, escolaId: escolaIdFinal, senha: undefined } });
         }

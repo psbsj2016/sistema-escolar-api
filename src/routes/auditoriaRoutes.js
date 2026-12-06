@@ -3,62 +3,84 @@ const router = express.Router();
 const connectDB = require('../config/db');
 const jwt = require('jsonwebtoken');
 
-// 🧠 FUNÇÃO MÁGICA: Extrai os dados do utilizador de qualquer lugar possível (Até do Cookie direto!)
-const obterDadosUtilizador = (req) => {
-    // 1. Tenta ler formatos comuns de objetos anexados pelo verifyJWT global
+const obterDadosUtilizador = async (database, req) => {
+    let base = null;
     const alvo = req.usuario || req.user || req.tokenData;
+
     if (alvo && alvo.escolaId) {
-        return {
+        base = {
             id: alvo.id || alvo.userId,
             escolaId: alvo.escolaId,
-            nome: alvo.nome || alvo.login || 'Membro da Equipa',
-            tipo: alvo.tipo || 'Equipe'
+            nome: alvo.nome || alvo.login || '',
+            tipo: alvo.tipo || ''
         };
-    }
-
-    // 2. Tenta ler propriedades diretas anexadas no objeto 'req'
-    if (req.escolaId) {
-        return {
+    } else if (req.escolaId) {
+        base = {
             id: req.userId || req.id,
             escolaId: req.escolaId,
-            nome: req.usuarioNome || req.login || 'Membro da Equipa',
-            tipo: req.usuarioTipo || req.tipo || 'Equipe'
+            nome: req.usuarioNome || req.login || '',
+            tipo: req.usuarioTipo || req.tipo || ''
         };
+    } else {
+        try {
+            const token = req.cookies?.token_acesso || req.headers.authorization?.split(' ')[1];
+            if (token) {
+                const decoded = jwt.verify(token, process.env.JWT_SECRET);
+                base = {
+                    id: decoded.id,
+                    escolaId: decoded.escolaId,
+                    nome: decoded.nome || decoded.login || '',
+                    tipo: decoded.tipo || ''
+                };
+            }
+        } catch (e) {}
     }
 
-    // 🛡️ 3. PLANO DE CONTINGÊNCIA ABSOLUTO: Se o verifyJWT falhou a passar os dados, nós lemos o cookie diretamente!
-    try {
-        const token = req.cookies?.token_acesso || req.headers.authorization?.split(' ')[1];
-        if (token) {
-            const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            return {
-                id: decoded.id,
-                escolaId: decoded.escolaId,
-                nome: decoded.nome || decoded.login || 'Membro da Equipa',
-                tipo: decoded.tipo || 'Equipe'
-            };
+    if (!base || !base.escolaId) return null;
+
+    // Fallback: busca nome e cargo reais no banco se o token for anterior à atualização
+    if ((!base.nome || !base.tipo) && base.id) {
+        const u = await database.collection('usuarios').findOne(
+            { id: base.id },
+            { projection: { nome: 1, login: 1, tipo: 1 } }
+        );
+        if (u) {
+            if (!base.nome) base.nome = u.nome || u.login || 'Membro da Equipa';
+            if (!base.tipo) base.tipo = u.tipo || 'Equipe';
         }
-    } catch (e) {
-        console.error("Falha na contingência de segurança da auditoria:", e);
     }
 
-    return null; // Se mesmo assim não houver token, o acesso é realmente negado
+    return {
+        id: base.id,
+        escolaId: base.escolaId,
+        nome: base.nome || 'Membro da Equipa',
+        tipo: base.tipo || 'Equipe'
+    };
 };
 
-// 🔍 1. LISTAR OS LOGS
+// 🔍 1. LISTAR OS LOGS (Restrito à Gestão)
 router.get('/', async (req, res) => {
     try {
         const database = await connectDB();
-        const user = obterDadosUtilizador(req);
-        
+        const user = await obterDadosUtilizador(database, req);
+
         if (!user || !user.escolaId) {
             return res.status(401).json({ error: 'Acesso negado: Login inválido.' });
         }
+        if (user.tipo !== 'Gestor' && user.tipo !== 'Secretaria') {
+            return res.status(403).json({ error: 'Acesso restrito à gestão.' });
+        }
+
+        const filtro = { escolaId: user.escolaId };
+        if (req.query.acao) {
+            filtro.acao = String(req.query.acao).trim();
+        }
+        const limite = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 150));
 
         const logs = await database.collection('auditoria')
-            .find({ escolaId: user.escolaId })
+            .find(filtro, { projection: { _id: 0 } })
             .sort({ data: -1 })
-            .limit(100)
+            .limit(limite)
             .toArray();
 
         res.status(200).json(logs);
@@ -71,9 +93,14 @@ router.get('/', async (req, res) => {
 // 📝 2. GRAVAR UM LOG
 router.post('/', async (req, res) => {
     try {
-        const { acao, detalhes } = req.body;
+        const acao = String(req.body?.acao || '').trim().slice(0, 120);
+        const detalhes = String(req.body?.detalhes || '').trim().slice(0, 1000);
+        if (!acao) {
+            return res.status(400).json({ error: 'O campo ação é obrigatório.' });
+        }
+
         const database = await connectDB();
-        const user = obterDadosUtilizador(req);
+        const user = await obterDadosUtilizador(database, req);
 
         if (!user || !user.escolaId) {
             return res.status(401).json({ error: 'Acesso negado.' });
@@ -84,8 +111,8 @@ router.post('/', async (req, res) => {
             usuarioId: user.id,
             usuarioNome: user.nome,
             usuarioTipo: user.tipo,
-            acao: acao,
-            detalhes: detalhes || '',
+            acao,
+            detalhes,
             data: new Date().toISOString()
         };
 

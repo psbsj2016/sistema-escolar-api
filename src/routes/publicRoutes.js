@@ -817,6 +817,83 @@ async function handleValidarContratoPublico(req, res) {
 router.get('/validar-contrato/:id', handleValidarContratoPublico);
 router.post('/validar-contrato/:id', handleValidarContratoPublico);
 
+// ============================================================================
+// 🎓 VALIDAÇÃO PÚBLICA DE CERTIFICADOS POR QR CODE / CÓDIGO ÚNICO
+// ============================================================================
+function gerarHashCertificadoPublico({ codigo, escolaId, nomeAluno, cpfAluno, curso, cargaHoraria, dataInicio, dataFim }) {
+    const base = [
+        String(codigo || '').trim().toUpperCase(),
+        String(escolaId || '').trim(),
+        String(nomeAluno || '').trim().toUpperCase(),
+        String(cpfAluno || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase(),
+        String(curso || '').trim().toUpperCase(),
+        String(cargaHoraria || '').trim(),
+        String(dataInicio || '').trim(),
+        String(dataFim || '').trim()
+    ].join('|');
+    return crypto.createHash('sha256').update(base, 'utf8').digest('hex');
+}
+
+router.get('/validar-certificado/:codigo', async (req, res) => {
+    try {
+        const codigoBusca = String(req.params.codigo || '').trim().toUpperCase();
+        if (!codigoBusca || codigoBusca.length < 4) {
+            return res.status(400).json({ valid: false, error: 'Código de certificado inválido.' });
+        }
+
+        const database = await connectDB();
+        const cert = await database.collection('certificados').findOne({ codigo: codigoBusca });
+        if (!cert) {
+            return res.status(404).json({ valid: false, error: 'Nenhum certificado oficial encontrado com este código.' });
+        }
+
+        let statusIntegridade = 'HISTORICO';
+        let hashConfere = null;
+        if (cert.hashSha256) {
+            const recalculado = gerarHashCertificadoPublico(cert);
+            hashConfere = (recalculado === cert.hashSha256);
+            statusIntegridade = hashConfere ? 'INTEGRO' : 'ADULTERADO';
+        }
+
+        const escola = cert.escolaId
+            ? (await database.collection('escola').findOne({ escolaId: cert.escolaId }, { projection: { nome: 1, cnpj: 1, foto: 1, cidade: 1, estado: 1 } }) || {})
+            : {};
+
+        const dataEmissaoBR = cert.dataEmissao || cert.dataCriacao
+            ? new Date(cert.dataEmissao || cert.dataCriacao).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })
+            : 'Não informada';
+
+        res.json({
+            valid: statusIntegridade !== 'ADULTERADO',
+            statusIntegridade,
+            codigo: cert.codigo,
+            aluno: {
+                nome: cert.nomeAluno || 'Não informado',
+                cpfMascarado: mascararCPF(cert.cpfAluno)
+            },
+            curso: cert.curso || 'Não informado',
+            cargaHoraria: cert.cargaHoraria || '-',
+            periodo: {
+                inicio: cert.dataInicio || '-',
+                fim: cert.dataFim || '-'
+            },
+            dataEmissao: dataEmissaoBR,
+            instituicao: {
+                nome: cert.escolaNome || escola.nome || 'Instituição de Ensino',
+                cnpj: cert.escolaCnpj || escola.cnpj || 'Não informado',
+                logo: escola.foto || ''
+            },
+            auditoria: {
+                hashSha256: cert.hashSha256 || null,
+                hashConfere
+            }
+        });
+    } catch (error) {
+        console.error('Erro em /validar-certificado:', error);
+        res.status(500).json({ valid: false, error: 'Erro interno ao validar certificado.' });
+    }
+});
+
 router.post('/receber-matricula', async (req, res) => {
     try {
         const database = await connectDB();
@@ -859,7 +936,10 @@ router.post('/receber-matricula', async (req, res) => {
 
         console.log("Iniciando processamento da matrícula para:", email); 
 
-        const escola = await database.collection('escola').findOne({ escolaId: escolaId }) || {};
+        const escola = escolaId ? await database.collection('escola').findOne({ escolaId: String(escolaId).trim() }) : null;
+        if (!escola) {
+            return res.status(404).json({ success: false, error: 'Instituição não encontrada para esta matrícula.' });
+        }
         const idAlunoGerado = crypto.randomUUID();
         
        // 1. BUSCA AUTOMÁTICA DO CURSO E VALOR REAL NO CADASTRO (Por ID ou nome normalizado)
@@ -947,14 +1027,18 @@ router.post('/receber-matricula', async (req, res) => {
 
         // 4. GERADOR DO CARNÊ AUTOMÁTICO
         const parcelas = [];
-        const dataAtual = new Date();
-        const diaPagar = parseInt(diaVencimento) || 10;
+        const hojeBRIso = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit'
+        }).format(new Date());
+        const [anoBR, mesBR] = hojeBRIso.split('-').map(Number);
+        const diaPagar = parseInt(diaVencimento, 10) || 10;
         const idLote = Date.now().toString();
         const dataGeracao = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 
         for (let i = 1; i <= duracaoMeses; i++) {
-            let dataVenc = new Date(dataAtual.getFullYear(), dataAtual.getMonth() + i, diaPagar);
-            if (dataVenc.getDate() !== diaPagar) dataVenc.setDate(0);
+            const dtVenc = new Date(anoBR, (mesBR - 1) + i, diaPagar, 12, 0, 0);
+            if (dtVenc.getDate() !== diaPagar) dtVenc.setDate(0);
+            const vencIsoLocal = `${dtVenc.getFullYear()}-${String(dtVenc.getMonth() + 1).padStart(2, '0')}-${String(dtVenc.getDate()).padStart(2, '0')}`;
 
             const descParcela = duracaoMeses === 1
                 ? 'Parcela Única (1/1)'
@@ -968,7 +1052,7 @@ router.post('/receber-matricula', async (req, res) => {
                 idAluno: idAlunoGerado,
                 alunoNome: nome,
                 valor: valorMensalidade,
-                vencimento: dataVenc.toISOString().split('T')[0],
+                vencimento: vencIsoLocal,
                 status: 'Pendente',
                 descricao: descParcela,
                 tipo: 'Receita',
@@ -1196,30 +1280,27 @@ router.post('/receber-matricula', async (req, res) => {
 if (!global.escolaEmitter) {
     const EventEmitter = require('events');
     global.escolaEmitter = new EventEmitter();
+    global.escolaEmitter.setMaxListeners(150);
 }
 
 router.get('/stream-matricula/:escolaId', (req, res) => {
-    // 1. Configuramos o cabeçalho para manter a ligação aberta como uma "stream"[cite: 6]
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
     const escolaId = req.params.escolaId;
-
-    // 2. Criamos o ouvinte para a escola específica que o aluno tem aberta[cite: 6]
     const enviarAtualizacao = (idDaEscolaAtualizada) => {
         if (idDaEscolaAtualizada === escolaId) {
-            // O servidor envia o código 'RELOAD' para o navegador do aluno[cite: 6]
             res.write(`data: ${JSON.stringify({ type: 'RELOAD' })}\n\n`);
         }
     };
 
-    // 3. Ligamos o ouvinte ao Mega-fone global[cite: 6]
+    const heartbeat = setInterval(() => { res.write(': ping\n\n'); }, 25000);
     global.escolaEmitter.on('atualizacao-escola', enviarAtualizacao);
 
-    // 4. Quando o aluno fecha a página, removemos o ouvinte para manter o servidor rápido e leve[cite: 6]
     req.on('close', () => {
+        clearInterval(heartbeat);
         global.escolaEmitter.removeListener('atualizacao-escola', enviarAtualizacao);
     });
 });

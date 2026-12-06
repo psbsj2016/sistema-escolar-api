@@ -73,6 +73,16 @@ async function obterEscolaUnificada(db, req) {
     return { escola: escolaUnificada, emailUsuario, ativacao };
 }
 
+async function obterCargoUsuario(db, req) {
+    const tipoDireto = req.usuario?.tipo || req.user?.tipo || req.tokenData?.tipo || req.usuarioTipo || req.tipo;
+    if (tipoDireto) return tipoDireto;
+    if (req.userId) {
+        const u = await db.collection('usuarios').findOne({ id: req.userId }, { projection: { tipo: 1 } });
+        if (u && u.tipo) return u.tipo;
+    }
+    return '';
+}
+
 router.get('/', async (req, res) => {
     try {
         const db = await connectDB();
@@ -92,6 +102,11 @@ router.get('/', async (req, res) => {
 router.put('/', async (req, res) => {
     try {
         const db = await connectDB();
+        const cargo = await obterCargoUsuario(db, req);
+        if (cargo === 'Aluno' || cargo === 'Professor') {
+            return res.status(403).json({ error: 'Permissão insuficiente para alterar os dados da instituição.' });
+        }
+
         const { emailUsuario } = await obterEscolaUnificada(db, req);
         const { _id, plano, dataExpiracao, pinUsado, historicoLicencas, ...dadosPerfilSeguros } = req.body;
 
@@ -103,7 +118,7 @@ router.put('/', async (req, res) => {
             { $set: payload },
             { upsert: true }
         );
-        
+
         if (global.escolaEmitter) {
             global.escolaEmitter.emit('atualizacao-escola', req.escolaId);
         }
@@ -114,30 +129,27 @@ router.put('/', async (req, res) => {
     }
 });
 
-// 🔐 VALIDAÇÃO DE PIN BLINDADA (Com Renovação Cumulativa e Registo no Histórico de Licenças)
+// 🔐 VALIDAÇÃO DE PIN 100% BLINDADA (Exige PIN ativo e não utilizado)
 router.post('/validar-pin', async (req, res) => {
     try {
+        const db = await connectDB();
+        const cargo = await obterCargoUsuario(db, req);
+        if (cargo === 'Aluno' || cargo === 'Professor') {
+            return res.status(403).json({ error: 'Apenas a gestão da escola pode validar chaves de ativação.' });
+        }
+
         const pinLimpo = String(req.body.pin ? req.body.pin : '').trim().toUpperCase();
-        if (!pinLimpo) {
+        if (!pinLimpo || pinLimpo.length < 4) {
             return res.status(400).json({ error: 'Por favor, digite um PIN válido.' });
         }
 
-        const db = await connectDB();
         const { escola: escolaAtual, emailUsuario } = await obterEscolaUnificada(db, req);
 
-        let ativacao = await db.collection('ativacoes').findOne({
-            $or: [
-                { pinAtivacao: pinLimpo },
-                { ultimoPinGerado: pinLimpo }
-            ]
+        // 🛡️ Exige correspondência exata com um PIN ainda ativo (pinAtivacao não consumido)
+        const ativacao = await db.collection('ativacoes').findOne({
+            pinAtivacao: pinLimpo,
+            ultimoPinUsado: { $ne: pinLimpo }
         });
-
-        if (!ativacao && emailUsuario) {
-            const ativPorEmail = await db.collection('ativacoes').findOne({ email: emailUsuario });
-            if (ativPorEmail && (ativPorEmail.status === 'Ativo' || ativPorEmail.status === 'Verificado') && ativPorEmail.ultimoPinUsado !== pinLimpo) {
-                ativacao = ativPorEmail;
-            }
-        }
 
         if (!ativacao) {
             return res.status(400).json({ error: 'PIN inválido, expirado ou já utilizado.' });
@@ -234,10 +246,14 @@ router.post('/validar-pin', async (req, res) => {
     }
 });
 
-// Gestão de Usuários da Escola
+// Gestão de Usuários da Escola (Restrito à Gestão)
 router.get('/usuarios', async (req, res) => {
     try {
         const db = await connectDB();
+        const cargo = await obterCargoUsuario(db, req);
+        if (cargo !== 'Gestor' && cargo !== 'Secretaria') {
+            return res.status(403).json({ error: 'Acesso restrito à gestão.' });
+        }
         const data = await db.collection('usuarios').find({ escolaId: req.escolaId }).toArray();
         res.json(data.map(({ _id, senha, ...rest }) => rest));
     } catch (error) {
