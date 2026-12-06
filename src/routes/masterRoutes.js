@@ -2,22 +2,28 @@ const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const bcrypt = require('bcrypt'); 
+const bcrypt = require('bcrypt');
 const connectDB = require('../config/db');
 const { Resend } = require('resend');
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
-// 🛡️ Middleware de Segurança do Master
+// 🛡️ Middleware de Segurança do Master (sem segredo fixo no código)
 const verifyMaster = (req, res, next) => {
+    const segredo = process.env.JWT_SECRET;
+    if (!segredo) {
+        console.error('❌ [MASTER] Variável JWT_SECRET não configurada.');
+        return res.status(500).json({ error: 'Erro de configuração de segurança no servidor.' });
+    }
+
     const authHeader = req.headers['authorization'];
-    if (!authHeader) return res.status(403).json({ error: 'Não autorizado.' });
-    
-    const segredo = process.env.JWT_SECRET ? process.env.JWT_SECRET : 'fallback_secret_ptt_2024_seguro';
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(403).json({ error: 'Não autorizado.' });
+    }
 
     try {
         jwt.verify(authHeader.split(' ')[1], segredo, (err, decoded) => {
-            if (err || !decoded.master) return res.status(401).json({ error: 'Acesso negado.' });
+            if (err || !decoded || !decoded.master) return res.status(401).json({ error: 'Acesso negado.' });
             next();
         });
     } catch (e) {
@@ -25,7 +31,6 @@ const verifyMaster = (req, res, next) => {
     }
 };
 
-// 🔍 Descobre o documento real da escola cruzando email e escolaId do utilizador
 async function localizarEscolaPorEmail(database, targetEmail) {
     const emailEscapado = targetEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regexEmail = new RegExp(`^${emailEscapado}$`, 'i');
@@ -36,7 +41,7 @@ async function localizarEscolaPorEmail(database, targetEmail) {
 
     const escolaId = usuario && usuario.escolaId ? usuario.escolaId : null;
     const criterios = [{ email: regexEmail }];
-    if (escolaId) criterios.push({ escolaId: escolaId });
+    if (escolaId) criterios.push({ escolaId });
     if (usuario && usuario.id) criterios.push({ donoId: usuario.id });
 
     const docsEscola = await database.collection('escola').find({ $or: criterios }).toArray();
@@ -47,7 +52,7 @@ async function localizarEscolaPorEmail(database, targetEmail) {
         docsEscola.forEach(d => { escolaUnificada = { ...escolaUnificada, ...d }; });
     }
 
-    const filtroAtualizacao = escolaId ? { escolaId: escolaId } : { email: targetEmail };
+    const filtroAtualizacao = escolaId ? { escolaId } : { email: targetEmail };
     return {
         escola: escolaUnificada,
         escolaId: escolaId || (escolaUnificada ? escolaUnificada.escolaId : null),
@@ -80,7 +85,8 @@ function calcularEstadoValidade(escola, ativacao) {
     if (dataExpStr) {
         const dExp = new Date(dataExpStr);
         if (!isNaN(dExp.getTime())) {
-            diasRestantes = Math.ceil((dExp.getTime() - agora.getTime()) / (1000 * 60 * 60 * 1000 * 24));
+            // ✅ Divisor correto: 86.400.000 ms (1 dia exato)
+            diasRestantes = Math.ceil((dExp.getTime() - agora.getTime()) / (1000 * 60 * 60 * 24));
         }
     }
 
@@ -94,13 +100,13 @@ router.post('/login', async (req, res) => {
     try {
         const senhaDigitada = req.body.senha;
         const senhaEnv = process.env.SENHA_DONO_HASH;
-        const segredo = process.env.JWT_SECRET ? process.env.JWT_SECRET : 'fallback_secret_ptt_2024_seguro';
-        
+        const segredo = process.env.JWT_SECRET;
+
         if (!senhaDigitada) return res.status(400).json({ error: 'Senha não fornecida.' });
-        if (!senhaEnv) return res.status(500).json({ error: 'A variável SENHA_DONO_HASH não está configurada no seu servidor.' });
+        if (!senhaEnv) return res.status(500).json({ error: 'A variável SENHA_DONO_HASH não está configurada no servidor.' });
+        if (!segredo) return res.status(500).json({ error: 'A variável JWT_SECRET não está configurada no servidor.' });
 
         let senhaValida = false;
-
         if (String(senhaEnv).startsWith('$2')) {
             senhaValida = await bcrypt.compare(String(senhaDigitada), String(senhaEnv));
         } else {
@@ -113,26 +119,25 @@ router.post('/login', async (req, res) => {
         }
         res.status(401).json({ error: 'Senha incorreta.' });
     } catch (error) {
-        console.error("🚨 Erro Crítico no login master:", error.message);
-        res.status(500).json({ error: `Erro 500: ${error.message}` });
+        console.error('🚨 Erro Crítico no login master:', error.message);
+        res.status(500).json({ error: 'Erro interno no login master.' });
     }
 });
 
 // ==========================================
-// 2. LISTAR TODAS AS ESCOLAS (COM RAIO-X DE ALUNOS E EQUIPA)
+// 2. LISTAR TODAS AS ESCOLAS
 // ==========================================
 router.get('/ativacoes', verifyMaster, async (req, res) => {
     try {
         const database = await connectDB();
-        
+
         const [ativacoes, escolas, usuarios, alunos] = await Promise.all([
             database.collection('ativacoes').find({}).toArray(),
             database.collection('escola').find({}).toArray(),
-            database.collection('usuarios').find({}).toArray(),
-            database.collection('alunos').find({}).toArray()
+            database.collection('usuarios').find({}, { projection: { id: 1, escolaId: 1, login: 1, email: 1, tipo: 1, alunoRefId: 1 } }).toArray(),
+            database.collection('alunos').find({}, { projection: { escolaId: 1, status: 1 } }).toArray()
         ]);
 
-        // Pré-calcula a quantidade de alunos ativos e membros da equipa por escolaId
         const contagemAlunosPorEscola = {};
         alunos.forEach(al => {
             if (!al.escolaId) return;
@@ -152,18 +157,20 @@ router.get('/ativacoes', verifyMaster, async (req, res) => {
         });
 
         const listaFinal = [];
-        const emailsProcessados = new Set(); 
+        const emailsProcessados = new Set();
 
-        for (let a of ativacoes) {
+        for (const a of ativacoes) {
             if (!a.email) continue;
-            
             const email = String(a.email).toLowerCase().trim();
-            const user = usuarios.find(u => (u.login && String(u.login).toLowerCase().trim() === email) || (u.email && String(u.email).toLowerCase().trim() === email));
-            const escola = escolas.find(e => 
+            const user = usuarios.find(u =>
+                (u.login && String(u.login).toLowerCase().trim() === email) ||
+                (u.email && String(u.email).toLowerCase().trim() === email)
+            );
+            const escola = escolas.find(e =>
                 (e.email && String(e.email).toLowerCase().trim() === email) ||
                 (user && user.escolaId && e.escolaId === user.escolaId)
             );
-            
+
             let statusFinal = a.status ? a.status : 'Pendente';
             if (statusFinal === 'Ativo') statusFinal = 'Verificado';
             if (escola && escola.plano === 'Bloqueado') statusFinal = 'Bloqueado';
@@ -173,7 +180,7 @@ router.get('/ativacoes', verifyMaster, async (req, res) => {
             const escId = (escola && escola.escolaId) ? escola.escolaId : (user ? user.escolaId : null);
 
             listaFinal.push({
-                email: email,
+                email,
                 nomeEscola: (escola && escola.nome && escola.nome !== 'Escola') ? escola.nome : '',
                 escolaId: escId || '',
                 alunosAtivos: escId ? (contagemAlunosPorEscola[escId] || 0) : 0,
@@ -181,21 +188,20 @@ router.get('/ativacoes', verifyMaster, async (req, res) => {
                 status: statusFinal,
                 pinAtivacao: a.pinAtivacao ? a.pinAtivacao : '',
                 plano: planoAtual,
-                dataExpiracao: dataExpiracao,
-                diasRestantes: diasRestantes
+                dataExpiracao,
+                diasRestantes
             });
             emailsProcessados.add(email);
         }
 
-        for (let e of escolas) {
+        for (const e of escolas) {
             if (!e.email) continue;
             const email = String(e.email).toLowerCase().trim();
-            
             if (!emailsProcessados.has(email)) {
                 const { dataExpiracao, diasRestantes } = calcularEstadoValidade(e, null);
                 const escId = e.escolaId || null;
                 listaFinal.push({
-                    email: email,
+                    email,
                     nomeEscola: (e.nome && e.nome !== 'Escola') ? e.nome : '',
                     escolaId: escId || '',
                     alunosAtivos: escId ? (contagemAlunosPorEscola[escId] || 0) : 0,
@@ -203,8 +209,8 @@ router.get('/ativacoes', verifyMaster, async (req, res) => {
                     status: e.plano === 'Bloqueado' ? 'Bloqueado' : 'Verificado',
                     pinAtivacao: '',
                     plano: e.plano ? e.plano : 'Essencial',
-                    dataExpiracao: dataExpiracao,
-                    diasRestantes: diasRestantes
+                    dataExpiracao,
+                    diasRestantes
                 });
                 emailsProcessados.add(email);
             }
@@ -212,13 +218,13 @@ router.get('/ativacoes', verifyMaster, async (req, res) => {
 
         res.json(listaFinal);
     } catch (error) {
-        console.error("🚨 Erro Crítico ao puxar ativações:", error.message);
+        console.error('🚨 Erro Crítico ao puxar ativações:', error.message);
         res.status(500).json({ error: 'Erro interno ao carregar dados.' });
     }
 });
 
 // ==========================================
-// 3. GERAR PIN OU ATIVAR DIRETAMENTE (+ ENVIO DE E-MAIL E HISTÓRICO)
+// 3. GERAR PIN OU ATIVAR DIRETAMENTE
 // ==========================================
 router.post('/gerar-pin', verifyMaster, async (req, res) => {
     try {
@@ -227,8 +233,8 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
 
         const database = await connectDB();
         const targetEmail = String(email).toLowerCase().trim();
-        const dias = parseInt(diasValidade) ? parseInt(diasValidade) : (plano === 'Teste' ? 7 : 30);
-        const modo = modoAtivacao ? modoAtivacao : 'pin';
+        const dias = parseInt(diasValidade, 10) || (plano === 'Teste' ? 7 : 30);
+        const modo = modoAtivacao || 'pin';
 
         const { escola: escolaExistente, escolaId, filtroAtualizacao } = await localizarEscolaPorEmail(database, targetEmail);
         const agora = new Date();
@@ -252,7 +258,7 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
             const novoRegistoHistorico = {
                 id: 'LIC-' + Date.now().toString().slice(-6),
                 data: agoraIso,
-                plano: plano,
+                plano,
                 diasAdicionados: dias,
                 pin: 'ATIVAÇÃO DIRETA',
                 novaExpiracao: novaDataExp,
@@ -265,7 +271,7 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
                 {
                     $set: {
                         email: targetEmail,
-                        plano: plano,
+                        plano,
                         diasValidade: dias,
                         pinAtivacao: '',
                         ultimoPinGerado: pin,
@@ -279,7 +285,7 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
 
             const dadosEscola = {
                 email: targetEmail,
-                plano: plano,
+                plano,
                 status: 'Ativo',
                 dataAtivacao: agoraIso,
                 dataExpiracao: novaDataExp,
@@ -287,24 +293,16 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
             };
             if (escolaId) dadosEscola.escolaId = escolaId;
 
-            await database.collection('escola').updateOne(
-                filtroAtualizacao,
-                { $set: dadosEscola },
-                { upsert: true }
-            );
+            await database.collection('escola').updateOne(filtroAtualizacao, { $set: dadosEscola }, { upsert: true });
 
             if (escolaId) {
-                await database.collection('escola').deleteMany({
-                    email: targetEmail,
-                    escolaId: { $ne: escolaId }
-                });
+                await database.collection('escola').deleteMany({ email: targetEmail, escolaId: { $ne: escolaId } });
                 if (global.escolaEmitter) global.escolaEmitter.emit('atualizacao-escola', escolaId);
             }
 
-            // 📧 Disparo de e-mail informativo automático (não trava se falhar)
             if (resend) {
                 try {
-                    const dataBr = new Date(novaDataExp).toLocaleDateString('pt-BR');
+                    const dataBr = new Date(novaDataExp).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
                     await resend.emails.send({
                         from: 'Sistema PTT <contato@sistemaptt.com.br>',
                         to: targetEmail,
@@ -319,23 +317,15 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
                 } catch (eMail) {}
             }
 
-            return res.json({
-                success: true,
-                modo: 'direto',
-                pin: pin,
-                plano: plano,
-                dias: dias,
-                dataExpiracao: novaDataExp
-            });
+            return res.json({ success: true, modo: 'direto', pin, plano, dias, dataExpiracao: novaDataExp });
         }
 
-        // Modo PIN: Gera o PIN e deixa pronto para o cliente validar
         await database.collection('ativacoes').updateOne(
             { email: targetEmail },
             {
                 $set: {
                     email: targetEmail,
-                    plano: plano,
+                    plano,
                     diasValidade: dias,
                     pinAtivacao: pin,
                     ultimoPinGerado: pin,
@@ -345,7 +335,6 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
             { upsert: true }
         );
 
-        // 📧 Envia o PIN gerado automaticamente para o e-mail do cliente
         if (resend) {
             try {
                 await resend.emails.send({
@@ -364,7 +353,7 @@ router.post('/gerar-pin', verifyMaster, async (req, res) => {
 
         res.json({ success: true, modo: 'pin', pin, plano, dias });
     } catch (error) {
-        console.error("🚨 Erro ao gerar PIN / atualizar plano:", error.message);
+        console.error('🚨 Erro ao gerar PIN / atualizar plano:', error.message);
         res.status(500).json({ error: 'Erro ao processar atualização de plano.' });
     }
 });
@@ -387,10 +376,10 @@ router.post('/bloquear', verifyMaster, async (req, res) => {
 
         await database.collection('ativacoes').updateOne(
             { email: target },
-            { $set: { status: 'Bloqueado', planoAnterior: planoAnterior } }
+            { $set: { status: 'Bloqueado', planoAnterior } }
         );
 
-        const dadosBloqueio = { email: target, plano: 'Bloqueado', status: 'Bloqueado', planoAnterior: planoAnterior };
+        const dadosBloqueio = { email: target, plano: 'Bloqueado', status: 'Bloqueado', planoAnterior };
         if (escolaId) dadosBloqueio.escolaId = escolaId;
 
         await database.collection('escola').updateOne(filtroAtualizacao, { $set: dadosBloqueio });
@@ -401,13 +390,13 @@ router.post('/bloquear', verifyMaster, async (req, res) => {
 
         res.json({ success: true });
     } catch (error) {
-        console.error("🚨 Erro ao bloquear conta:", error.message);
+        console.error('🚨 Erro ao bloquear conta:', error.message);
         res.status(500).json({ error: 'Erro ao bloquear conta.' });
     }
 });
 
 // ==========================================
-// 4.1 DESBLOQUEAR / REATIVAR CONTA COM 1 CLIQUE
+// 4.1 DESBLOQUEAR / REATIVAR CONTA
 // ==========================================
 router.post('/desbloquear', verifyMaster, async (req, res) => {
     try {
@@ -425,10 +414,12 @@ router.post('/desbloquear', verifyMaster, async (req, res) => {
 
         const agora = new Date();
         let novaDataExp = (escola && escola.dataExpiracao) ? new Date(escola.dataExpiracao) : agora;
-        const diasSomar = parseInt(diasExtras) ? parseInt(diasExtras) : 30;
+        const diasSomar = parseInt(diasExtras, 10) || 30;
+        let diasEfetivamenteAdicionados = 0;
 
         if (isNaN(novaDataExp.getTime()) || novaDataExp <= agora) {
             novaDataExp = new Date(agora.getTime() + (diasSomar * 24 * 60 * 60 * 1000));
+            diasEfetivamenteAdicionados = diasSomar;
         }
 
         const novaDataExpIso = novaDataExp.toISOString();
@@ -439,10 +430,10 @@ router.post('/desbloquear', verifyMaster, async (req, res) => {
             id: 'LIC-' + Date.now().toString().slice(-6),
             data: agoraIso,
             plano: planoRestaurado,
-            diasAdicionados: diasSomar,
+            diasAdicionados: diasEfetivamenteAdicionados,
             pin: 'REATIVAÇÃO',
             novaExpiracao: novaDataExpIso,
-            origem: 'Reativação (Master)'
+            origem: diasEfetivamenteAdicionados > 0 ? 'Reativação com extensão (Master)' : 'Desbloqueio mantendo validade (Master)'
         };
         const historicoAtualizado = [novoRegistoHistorico, ...historicoExistente].slice(0, 20);
 
@@ -468,29 +459,22 @@ router.post('/desbloquear', verifyMaster, async (req, res) => {
         };
         if (escolaId) dadosDesbloqueio.escolaId = escolaId;
 
-        await database.collection('escola').updateOne(
-            filtroAtualizacao,
-            { $set: dadosDesbloqueio },
-            { upsert: true }
-        );
+        await database.collection('escola').updateOne(filtroAtualizacao, { $set: dadosDesbloqueio }, { upsert: true });
 
         if (escolaId) {
-            await database.collection('escola').deleteMany({
-                email: target,
-                escolaId: { $ne: escolaId }
-            });
+            await database.collection('escola').deleteMany({ email: target, escolaId: { $ne: escolaId } });
             if (global.escolaEmitter) global.escolaEmitter.emit('atualizacao-escola', escolaId);
         }
 
-        res.json({ success: true, plano: planoRestaurado, dataExpiracao: novaDataExpIso });
+        res.json({ success: true, plano: planoRestaurado, dataExpiracao: novaDataExpIso, diasAdicionados: diasEfetivamenteAdicionados });
     } catch (error) {
-        console.error("🚨 Erro ao desbloquear conta:", error.message);
+        console.error('🚨 Erro ao desbloquear conta:', error.message);
         res.status(500).json({ error: 'Erro ao desbloquear conta.' });
     }
 });
 
 // ==========================================
-// 5. OBLITERAR CONTA
+// 5. OBLITERAR CONTA (LIMPEZA COMPLETA DE TODAS AS COLEÇÕES)
 // ==========================================
 router.post('/excluir-conta', verifyMaster, async (req, res) => {
     try {
@@ -502,23 +486,40 @@ router.post('/excluir-conta', verifyMaster, async (req, res) => {
         const { escolaId } = await localizarEscolaPorEmail(database, target);
 
         if (escolaId) {
+            // Remove biometria vinculada aos usuários desta escola antes de apagar os usuários
+            const usuariosDaEscola = await database.collection('usuarios')
+                .find({ escolaId }, { projection: { id: 1 } })
+                .toArray();
+            const userIds = usuariosDaEscola.map(u => u.id).filter(Boolean);
+            if (userIds.length > 0) {
+                await database.collection('biometria').deleteMany({ userId: { $in: userIds } });
+            }
+
             const colecoes = [
                 'alunos', 'turmas', 'cursos', 'financeiro', 'eventos',
                 'chamadas', 'avaliacoes', 'planejamentos', 'usuarios',
-                'estoques', 'contratos', 'notificacoes', 'workspace_posts',
-                'workspace_notificacoes', 'workspace_entregas', 'workspace_materiais'
+                'estoques', 'contratos', 'certificados', 'notificacoes',
+                'auditoria', 'logs_emails', 'logs_validacao_contratos',
+                'backups_automaticos', 'push_subscriptions',
+                'password_resets', 'otp_contratos',
+                'workspace_posts', 'workspace_notificacoes', 'workspace_entregas',
+                'workspace_materiais', 'workspace_avaliacoes', 'workspace_video_aulas',
+                'workspace_biblioteca', 'workspace_arena', 'workspace_avisos_salvos'
             ];
-            for (const col of colecoes) {
-                await database.collection(col).deleteMany({ escolaId: escolaId });
-            }
-            await database.collection('escola').deleteMany({ escolaId: escolaId });
+
+            await Promise.all(
+                colecoes.map(col => database.collection(col).deleteMany({ escolaId }))
+            );
+            await database.collection('escola').deleteMany({ escolaId });
         }
+
         await database.collection('escola').deleteMany({ email: target });
         await database.collection('usuarios').deleteMany({ login: target });
         await database.collection('ativacoes').deleteOne({ email: target });
-        res.json({ success: true, message: 'Conta obliterada.' });
+
+        res.json({ success: true, message: 'Conta e todos os registros vinculados foram obliterados.' });
     } catch (error) {
-        console.error("🚨 Erro ao excluir conta:", error.message);
+        console.error('🚨 Erro ao excluir conta:', error.message);
         res.status(500).json({ error: 'Erro ao excluir conta.' });
     }
 });
@@ -531,8 +532,10 @@ router.get('/notificacoes', verifyMaster, async (req, res) => {
         const database = await connectDB();
         const notificacoes = [];
 
-        const ativacoes = await database.collection('ativacoes').find({}).toArray();
-        const escolas = await database.collection('escola').find({}).toArray();
+        const [ativacoes, escolas] = await Promise.all([
+            database.collection('ativacoes').find({}).toArray(),
+            database.collection('escola').find({}).toArray()
+        ]);
 
         escolas.forEach(escola => {
             if (!escola.email || escola.plano === 'Bloqueado') return;
@@ -570,7 +573,7 @@ router.get('/notificacoes', verifyMaster, async (req, res) => {
 
         res.json(notificacoes);
     } catch (error) {
-        console.error("🚨 Erro ao carregar notificações:", error.message);
+        console.error('🚨 Erro ao carregar notificações:', error.message);
         res.status(500).json({ error: 'Erro ao carregar alertas.' });
     }
 });

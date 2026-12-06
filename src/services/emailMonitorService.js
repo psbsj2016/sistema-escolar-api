@@ -50,11 +50,18 @@ function formatarDataBrasilia(dateObj = new Date()) {
     return dateObj.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 }
 
+// 🔒 Atualização atômica: impede alertas duplicados quando webhooks chegam ao mesmo tempo
 async function notificarGestorFalhaEmail(database, registro, motivo) {
-    if (!registro || !registro.escolaId || registro.escolaId === 'SISTEMA') return;
-    if (registro.notificacaoFalhaEnviada) return;
+    if (!registro || !registro.id || !registro.escolaId || registro.escolaId === 'SISTEMA') return;
 
     try {
+        const trava = await database.collection('logs_emails').updateOne(
+            { id: registro.id, notificacaoFalhaEnviada: { $ne: true } },
+            { $set: { notificacaoFalhaEnviada: true } }
+        );
+
+        if (trava.modifiedCount === 0) return;
+
         await database.collection('notificacoes').insertOne({
             id: 'NOTI_' + crypto.randomUUID(),
             escolaId: registro.escolaId,
@@ -64,17 +71,11 @@ async function notificarGestorFalhaEmail(database, registro, motivo) {
             lida: false,
             dataCriacao: new Date().toISOString()
         });
-
-        await database.collection('logs_emails').updateOne(
-            { id: registro.id },
-            { $set: { notificacaoFalhaEnviada: true } }
-        );
     } catch (e) {
         console.warn('Aviso ao criar notificação de falha de e-mail:', e.message);
     }
 }
 
-// 📝 Registra qualquer disparo de e-mail no MongoDB (sucesso ou erro)
 async function registrarEnvioEmail({
     escolaId = 'SISTEMA',
     resendId = null,
@@ -144,7 +145,6 @@ async function registrarEnvioEmail({
     }
 }
 
-// 🔄 Aplica atualização de status (vinda do Webhook ou da consulta direta na API do Resend)
 async function aplicarAtualizacaoStatus({ resendId, novoStatus, detalhe = null, dataEvento = null }) {
     if (!resendId || !novoStatus) return null;
     const database = await connectDB();
@@ -167,10 +167,12 @@ async function aplicarAtualizacaoStatus({ resendId, novoStatus, detalhe = null, 
     }
 
     const historico = Array.isArray(registro.historicoEventos) ? [...registro.historicoEventos] : [];
-    const ultimo = historico[historico.length - 1];
-    const jaRegistrado = historico.some(h => h.status === novoStatus && (!detalhe || h.descricao.includes(detalhe)));
+    const detalheCurto = detalhe ? String(detalhe).slice(0, 120) : '';
+    const jaRegistrado = historico.some(h =>
+        h.status === novoStatus && (!detalheCurto || String(h.descricao || '').includes(detalheCurto))
+    );
 
-    if (!jaRegistrado || (ultimo && ultimo.status !== novoStatus)) {
+    if (!jaRegistrado) {
         historico.push({
             status: novoStatus,
             descricao: detalhe
@@ -203,7 +205,6 @@ async function aplicarAtualizacaoStatus({ resendId, novoStatus, detalhe = null, 
     return atualizado;
 }
 
-// 📡 Processa payload enviado pelo Webhook do Resend
 async function processarWebhookResend(payload = {}) {
     const tipoEvento = payload.type || '';
     const data = payload.data || {};
@@ -229,7 +230,6 @@ async function processarWebhookResend(payload = {}) {
     return { updated: Boolean(atualizado), status: atualizado?.status || null };
 }
 
-// 🔎 Consulta direta à API do Resend (Plano B caso o servidor estivesse hibernando)
 async function sincronizarStatusComResend(registro) {
     if (!registro || !registro.resendId || !process.env.RESEND_API_KEY) {
         return registro;

@@ -1,11 +1,11 @@
 // src/config/cloudflareR2.js
-const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner"); // 🚀 NOVA FERRAMENTA: A Máquina de Bilhetes
-const crypto = require("crypto");
-const path = require("path");
+const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const crypto = require('crypto');
+const path = require('path');
 
 const r2Client = new S3Client({
-    region: "auto",
+    region: 'auto',
     endpoint: process.env.R2_ENDPOINT,
     credentials: {
         accessKeyId: process.env.R2_ACCESS_KEY_ID,
@@ -13,61 +13,88 @@ const r2Client = new S3Client({
     },
 });
 
-// A Função Antiga (Mantemos para retrocompatibilidade ou ficheiros pequenos)
+// 🛡️ Extensões seguras permitidas no bucket público (bloqueia .html, .svg, .js, executáveis)
+const EXTENSOES_PERMITIDAS = new Set([
+    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.csv',
+    '.jpg', '.jpeg', '.png', '.webp', '.gif',
+    '.mp3', '.wav', '.ogg', '.m4a', '.aac',
+    '.mp4', '.webm', '.mov', '.m4v',
+    '.zip', '.rar'
+]);
+
+const MIMES_BLOQUEADOS = new Set([
+    'text/html',
+    'application/xhtml+xml',
+    'image/svg+xml',
+    'application/javascript',
+    'text/javascript',
+    'application/x-msdownload'
+]);
+
+function validarArquivoSeguro(nomeOriginal, mimetype) {
+    const nomeLimpo = String(nomeOriginal || '').trim();
+    const extensao = path.extname(nomeLimpo).toLowerCase();
+    const mimeLimpo = String(mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+
+    if (!extensao || !EXTENSOES_PERMITIDAS.has(extensao)) {
+        throw new Error(`Tipo de arquivo não permitido (${extensao || 'sem extensão'}).`);
+    }
+    if (MIMES_BLOQUEADOS.has(mimeLimpo)) {
+        throw new Error(`Formato MIME bloqueado por segurança (${mimeLimpo}).`);
+    }
+    if (!process.env.R2_BUCKET_NAME || !process.env.R2_PUBLIC_URL) {
+        throw new Error('Configuração do Cloudflare R2 incompleta no servidor.');
+    }
+
+    return { extensao, mimeLimpo, baseUrl: process.env.R2_PUBLIC_URL.replace(/\/$/, '') };
+}
+
+// Upload direto pelo servidor (arquivos pequenos)
 const enviarParaR2 = async (fileBuffer, nomeOriginal, mimetype) => {
     try {
-        const hash = crypto.randomBytes(8).toString("hex");
-        const extensao = path.extname(nomeOriginal);
+        const { extensao, mimeLimpo, baseUrl } = validarArquivoSeguro(nomeOriginal, mimetype);
+        const hash = crypto.randomBytes(8).toString('hex');
         const nomeArquivo = `documentos/${Date.now()}-${hash}${extensao}`;
 
         const comando = new PutObjectCommand({
             Bucket: process.env.R2_BUCKET_NAME,
             Key: nomeArquivo,
             Body: fileBuffer,
-            ContentType: mimetype,
+            ContentType: mimeLimpo,
         });
 
         await r2Client.send(comando);
-        const baseUrl = process.env.R2_PUBLIC_URL.replace(/\/$/, "");
         return `${baseUrl}/${nomeArquivo}`;
     } catch (error) {
-        throw new Error("Falha no upload para o R2.");
+        console.error('❌ Erro ao enviar arquivo para o R2:', error.message);
+        throw new Error(error.message || 'Falha no upload para o R2.');
     }
 };
 
-// ============================================================================
-// 🚀 NOVA MAGIA DO PLANO B: GERAR BILHETE VIP (PRESIGNED URL)
-// ============================================================================
+// Bilhete VIP (Presigned URL para arquivos grandes)
 const gerarLinkUploadDireto = async (nomeOriginal, mimetype) => {
     try {
-        // 1. Criamos um nome seguro e único para o ficheiro gigante
-        const hash = crypto.randomBytes(8).toString("hex");
-        const extensao = path.extname(nomeOriginal);
+        const { extensao, mimeLimpo, baseUrl } = validarArquivoSeguro(nomeOriginal, mimetype);
+        const hash = crypto.randomBytes(8).toString('hex');
         const nomeArquivo = `documentos/${Date.now()}-${hash}${extensao}`;
 
-        // 2. Preparamos as regras do bilhete (onde vai ser guardado e qual o formato)
         const comando = new PutObjectCommand({
             Bucket: process.env.R2_BUCKET_NAME,
             Key: nomeArquivo,
-            ContentType: mimetype,
+            ContentType: mimeLimpo,
         });
 
-        // 3. A Nuvem assina o bilhete! Definimos que expira em 15 minutos (900 segundos).
-        // Isto dá tempo suficiente para a internet do aluno terminar um upload grande.
         const urlUpload = await getSignedUrl(r2Client, comando, { expiresIn: 900 });
-        
-        // 4. Preparamos o link final público (o que ficará guardado no banco de dados para leitura)
-        const baseUrl = process.env.R2_PUBLIC_URL.replace(/\/$/, "");
         const urlPublica = `${baseUrl}/${nomeArquivo}`;
 
         return {
-            urlUpload: urlUpload,   // Link secreto usado APENAS para enviar o ficheiro
-            urlPublica: urlPublica, // Link final que todos vão usar para ler o ficheiro
-            nomeFinal: nomeOriginal
+            urlUpload,
+            urlPublica,
+            nomeFinal: String(nomeOriginal || '').trim()
         };
     } catch (error) {
-        console.error("❌ Erro ao gerar Presigned URL:", error);
-        throw new Error("Falha na geração do Bilhete VIP para o R2.");
+        console.error('❌ Erro ao gerar Presigned URL:', error.message);
+        throw new Error(error.message || 'Falha na geração do Bilhete VIP para o R2.');
     }
 };
 

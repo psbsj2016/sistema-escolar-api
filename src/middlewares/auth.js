@@ -1,20 +1,34 @@
 const jwt = require('jsonwebtoken');
-const JWT_SECRET = process.env.JWT_SECRET;
 
 const verifyJWT = (req, res, next) => {
-    // Estas rotas não precisam de login para serem acedidas
-    if (req.path === '/' || req.path.startsWith('/auth/') || req.path.startsWith('/master/') || req.path.startsWith('/public/')) {
-        return next();
+    const segredo = process.env.JWT_SECRET;
+    if (!segredo) {
+        console.error('❌ [AUTH] Variável JWT_SECRET não configurada no servidor.');
+        return res.status(500).json({ error: 'Erro de configuração de segurança no servidor.' });
     }
-    
-    const token = req.cookies.token_acesso;
-    if (!token) return res.status(403).json({ error: 'Sessão não encontrada.' });
 
-    jwt.verify(token, JWT_SECRET, (err, decoded) => {
-        if (err) return res.status(401).json({ error: 'Sessão expirada.' });
+    const authHeader = req.headers?.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const token = req.cookies?.token_acesso || bearerToken;
+
+    if (!token) {
+        return res.status(403).json({ error: 'Sessão não encontrada.' });
+    }
+
+    jwt.verify(token, segredo, (err, decoded) => {
+        if (err || !decoded) {
+            return res.status(401).json({ error: 'Sessão expirada.' });
+        }
+
         req.userId = decoded.id;
         req.escolaId = decoded.escolaId || decoded.id;
         req.userTipo = decoded.tipo;
+        req.tipo = decoded.tipo;
+        req.usuarioTipo = decoded.tipo;
+        req.usuarioNome = decoded.nome || decoded.login || '';
+        req.login = decoded.login || '';
+        req.usuario = decoded;
+
         next();
     });
 };
