@@ -7,7 +7,7 @@ const { filtroTenant } = require('../middlewares/auth');
 const emailMonitor = require('../services/emailMonitorService');
 const publicRoutes = require('./publicRoutes');
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 const escHtml = (s) => String(s || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
 
 function exigirGestaoOuSecretaria(req, res, next) {
@@ -107,10 +107,13 @@ router.post('/:id/reenviar', async (req, res) => {
             return res.status(400).json({ success: false, error: 'Informe um endereço de e-mail válido.' });
         }
 
-        // Atualiza o e-mail apenas na ficha do aluno (mantém contratos.email intacto para preservar o hash SHA-256!)
+        if (!resend) {
+            return res.status(503).json({ success: false, error: 'Serviço de e-mail (RESEND_API_KEY) não configurado no servidor.' });
+        }
+
         if (atualizarCadastroAluno && item.alunoId && novoEmail !== item.destinatarioEmail) {
             await database.collection('alunos').updateOne(
-                { id: String(item.alunoId) },
+                { id: String(item.alunoId), escolaId: item.escolaId },
                 { $set: { email: novoEmail } }
             );
         }
@@ -119,71 +122,71 @@ router.post('/:id/reenviar', async (req, res) => {
         const anexosParaEnvio = [];
         const anexosLog = [];
 
-        // Se for e-mail de matrícula, regera os PDFs oficiais (Contrato Assinado + Carnês)
         if ((item.tipo === 'boas_vindas_matricula' || item.tipo === 'reenvio_matricula') && item.contratoId) {
-            const contrato = await database.collection('contratos').findOne({ id: item.contratoId });
+            const contrato = await database.collection('contratos').findOne({ id: item.contratoId, escolaId: item.escolaId });
 
             if (contrato && publicRoutes.helpers) {
                 const { gerarPdfBuffer, montarHtmlContratoOficial, montarHtmlCarnesOficial } = publicRoutes.helpers;
 
-                try {
-                    const metaJuridica = {
-                        idContrato: contrato.id,
-                        hashSha256: contrato.hashSha256 || '',
-                        assinaturaAluno: contrato.assinaturaAluno || '',
-                        assinaturaAlunoModo: contrato.assinaturaAlunoModo || 'desenho',
-                        assinaturaInstituicao: contrato.assinaturaInstituicao || escola.assinaturaInstituicao || '',
-                        representanteNome: contrato.representanteNome || escola.representanteNome || '',
-                        representanteCargo: contrato.representanteCargo || escola.representanteCargo || '',
-                        auditoria: contrato.auditoria || {},
-                        dataUTC: contrato.auditoria?.dataUTC || contrato.dataCriacao
-                    };
-                    const htmlContrato = montarHtmlContratoOficial(contrato.conteudoHTML, escola, contrato, metaJuridica);
-                    const pdfContrato = await gerarPdfBuffer(htmlContrato);
-                    anexosParaEnvio.push({
-                        filename: 'Contrato_Assinado.pdf',
-                        content: Buffer.from(pdfContrato).toString('base64')
-                    });
-                    anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'anexado', tamanhoBytes: pdfContrato.length });
-                } catch (errPdf1) {
-                    anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'erro', erro: errPdf1.message });
+                let parcelas = [];
+                if (item.idCarne) {
+                    parcelas = await database.collection('financeiro').find({ idCarne: item.idCarne, escolaId: item.escolaId }).sort({ vencimento: 1 }).toArray();
+                }
+                if (parcelas.length === 0 && item.alunoId) {
+                    const ultimaParc = await database.collection('financeiro')
+                        .find({ idAluno: item.alunoId, escolaId: item.escolaId })
+                        .sort({ dataCriacao: -1, vencimento: 1 })
+                        .limit(1)
+                        .toArray();
+                    if (ultimaParc[0]?.idCarne) {
+                        parcelas = await database.collection('financeiro')
+                            .find({ idCarne: ultimaParc[0].idCarne, escolaId: item.escolaId })
+                            .sort({ vencimento: 1 })
+                            .toArray();
+                    } else {
+                        parcelas = await database.collection('financeiro')
+                            .find({ idAluno: item.alunoId, escolaId: item.escolaId })
+                            .sort({ vencimento: 1 })
+                            .limit(60)
+                            .toArray();
+                    }
                 }
 
-                try {
-                    let parcelas = [];
-                    if (item.idCarne) {
-                        parcelas = await database.collection('financeiro').find({ idCarne: item.idCarne }).sort({ vencimento: 1 }).toArray();
+                const metaJuridica = {
+                    idContrato: contrato.id,
+                    hashSha256: contrato.hashSha256 || '',
+                    assinaturaAluno: contrato.assinaturaAluno || '',
+                    assinaturaAlunoModo: contrato.assinaturaAlunoModo || 'desenho',
+                    assinaturaInstituicao: contrato.assinaturaInstituicao || escola.assinaturaInstituicao || '',
+                    representanteNome: contrato.representanteNome || escola.representanteNome || '',
+                    representanteCargo: contrato.representanteCargo || escola.representanteCargo || '',
+                    auditoria: contrato.auditoria || {},
+                    dataUTC: contrato.auditoria?.dataUTC || contrato.dataCriacao
+                };
+
+                const htmlContrato = montarHtmlContratoOficial(contrato.conteudoHTML, escola, contrato, metaJuridica);
+                const promContrato = gerarPdfBuffer(htmlContrato);
+                const promCarne = parcelas.length > 0
+                    ? gerarPdfBuffer(montarHtmlCarnesOficial(parcelas, contrato.nomeAluno || contrato.nome || item.destinatarioNome, escola))
+                    : Promise.resolve(null);
+
+                // ⚡ Gera ambos os PDFs em paralelo
+                const [r1, r2] = await Promise.allSettled([promContrato, promCarne]);
+
+                if (r1.status === 'fulfilled' && r1.value) {
+                    anexosParaEnvio.push({ filename: 'Contrato_Assinado.pdf', content: Buffer.from(r1.value).toString('base64') });
+                    anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'anexado', tamanhoBytes: r1.value.length });
+                } else {
+                    anexosLog.push({ nome: 'Contrato_Assinado.pdf', status: 'erro', erro: r1.reason?.message || 'Erro ao gerar PDF' });
+                }
+
+                if (parcelas.length > 0) {
+                    if (r2.status === 'fulfilled' && r2.value) {
+                        anexosParaEnvio.push({ filename: 'Carnes_Mensalidades.pdf', content: Buffer.from(r2.value).toString('base64') });
+                        anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'anexado', tamanhoBytes: r2.value.length });
+                    } else {
+                        anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'erro', erro: r2.reason?.message || 'Erro ao gerar PDF' });
                     }
-                    if (parcelas.length === 0 && item.alunoId) {
-                        const ultimaParc = await database.collection('financeiro')
-                            .find({ idAluno: item.alunoId })
-                            .sort({ dataCriacao: -1, vencimento: 1 })
-                            .limit(1)
-                            .toArray();
-                        if (ultimaParc[0]?.idCarne) {
-                            parcelas = await database.collection('financeiro')
-                                .find({ idCarne: ultimaParc[0].idCarne })
-                                .sort({ vencimento: 1 })
-                                .toArray();
-                        } else {
-                            parcelas = await database.collection('financeiro')
-                                .find({ idAluno: item.alunoId })
-                                .sort({ vencimento: 1 })
-                                .limit(60)
-                                .toArray();
-                        }
-                    }
-                    if (parcelas.length > 0) {
-                        const htmlCarne = montarHtmlCarnesOficial(parcelas, contrato.nomeAluno || contrato.nome || item.destinatarioNome, escola);
-                        const pdfCarne = await gerarPdfBuffer(htmlCarne);
-                        anexosParaEnvio.push({
-                            filename: 'Carnes_Mensalidades.pdf',
-                            content: Buffer.from(pdfCarne).toString('base64')
-                        });
-                        anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'anexado', tamanhoBytes: pdfCarne.length });
-                    }
-                } catch (errPdf2) {
-                    anexosLog.push({ nome: 'Carnes_Mensalidades.pdf', status: 'erro', erro: errPdf2.message });
                 }
             }
         }
@@ -334,9 +337,9 @@ router.post('/sincronizar-matriculas-pendentes', async (req, res) => {
                 const parcelaRef = await database.collection('financeiro').findOne({ idAluno: alunoIdStr });
                 const corpoDoEmail = `
                     <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; line-height: 1.6;">
-                        <h2 style="color: #2c3e50;">Olá, ${aluno.nome || 'Aluno'}! 🎉</h2>
-                        <p>É com grande alegria que lhe damos as boas-vindas à <b>${escola.nome || 'nossa instituição'}</b>!</p>
-                        <p>A sua matrícula no curso <b>${nomeCurso}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
+                        <h2 style="color: #2c3e50;">Olá, ${escHtml(aluno.nome || 'Aluno')}! 🎉</h2>
+                        <p>É com grande alegria que lhe damos as boas-vindas à <b>${escHtml(escola.nome || 'nossa instituição')}</b>!</p>
+                        <p>A sua matrícula no curso <b>${escHtml(nomeCurso)}</b> foi realizada com sucesso e já preparamos tudo para você.</p>
                         <p>Em anexo a este e-mail, encontrará:</p>
                         <ul>
                             <li><b>O seu Contrato de Matrícula</b> (cópia digital);</li>
@@ -346,7 +349,7 @@ router.post('/sincronizar-matriculas-pendentes', async (req, res) => {
                             <b>📱 Atenção ao seu WhatsApp!</b><br>
                             Fique de olho no seu celular. Muito em breve, a nossa equipe entrará em contato para lhe passar novas informações e tirar qualquer dúvida que você possa ter!
                         </div>
-                        <p>Com os melhores cumprimentos,<br><b>Equipe ${escola.nome || 'PTT CURSOS'}</b></p>
+                        <p>Com os melhores cumprimentos,<br><b>Equipe ${escHtml(escola.nome || 'PTT CURSOS')}</b></p>
                     </div>
                 `;
 
@@ -409,9 +412,14 @@ router.post('/contrato/:contratoId/reenviar', async (req, res) => {
         }
 
         const alunoIdStr = String(contrato.alunoId || '').trim();
+        if (!resend) {
+            return res.status(503).json({ success: false, error: 'Serviço de e-mail (RESEND_API_KEY) não configurado no servidor.' });
+        }
+
+        const escolaIdRef = String(contrato.escolaId || req.escolaId || '').trim();
         if (atualizarCadastro && alunoIdStr && novoEmail !== String(contrato.email || '').toLowerCase()) {
             await database.collection('alunos').updateOne(
-                { id: alunoIdStr },
+                { id: alunoIdStr, escolaId: escolaIdRef },
                 { $set: { email: novoEmail } }
             );
         }

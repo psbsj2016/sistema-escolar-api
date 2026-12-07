@@ -6,8 +6,41 @@ const connectDB = require('../config/db');
 
 const verificarToken = async (req, res, next) => {
     const token = req.cookies?.token_acesso || req.headers.authorization?.split(' ')[1];
-    if (!token) return res.status(401).json({ error: 'Acesso negado.' });
+    if (!token || !req.escolaId) return res.status(401).json({ error: 'Acesso negado.' });
     next();
+};
+
+const obterEscolaArena = (req) => String(req.escolaId || '').trim();
+const escapeRegexArena = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const ehAlunoAtivoArena = (aluno) => {
+    if (!aluno) return false;
+    const st = String(aluno.status || 'Ativo').trim().toLowerCase();
+    if (st.includes('cancel') || st.includes('tranc') || st.includes('exclu') || st.includes('inativ') || st.includes('desist')) return false;
+    return st === 'ativo' || st === '' || st === 'assinante workspace';
+};
+
+const limparDesafiosExpirados = () => {
+    if (!global.desafiosAtivos) return;
+    const limite = Date.now() - 10 * 60 * 1000;
+    Object.keys(global.desafiosAtivos).forEach(k => {
+        if ((global.desafiosAtivos[k]?.criadoEm || 0) < limite) {
+            delete global.desafiosAtivos[k];
+        }
+    });
+};
+
+const obterClienteGroqArena = () => {
+    const chave = process.env.GROQ_API_KEY;
+    if (!chave) throw new Error('GROQ_API_KEY não configurada no servidor.');
+    const Groq = require('groq-sdk');
+    return new Groq({ apiKey: chave.trim() });
+};
+
+const parseJsonGroqArena = (txt) => {
+    let s = String(txt || '').trim();
+    if (s.startsWith('```')) s = s.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+    return JSON.parse(s);
 };
 
 // 🚀 LISTA DE CENÁRIOS ÉPICOS DE ROLEPLAY (Classificados por Nível CEFR)
@@ -61,22 +94,26 @@ global.desafiosAtivos = global.desafiosAtivos || {};
 // 🚀 CORREÇÃO 1: Rota ajustada para não ter '/arena' duplicado
 router.post('/desafio-aleatorio', verificarToken, async (req, res) => {
     try {
-        const { desafianteNome, escolaId, minutos } = req.body;
+        limparDesafiosExpirados();
+        const { desafianteNome, minutos } = req.body || {};
+        const escolaId = obterEscolaArena(req);
         const desafioId = 'rnd_' + Date.now();
-        
-        global.desafiosAtivos[desafioId] = { 
-            status: 'pendente', 
+
+        global.desafiosAtivos[desafioId] = {
+            status: 'pendente',
+            escolaId,
             desafiante: desafianteNome,
-            minutos: parseInt(minutos) || 10 // Guarda o tempo escolhido
+            minutos: parseInt(minutos, 10) || 10,
+            criadoEm: Date.now()
         };
 
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'DESAFIO_ALEATORIO_BROADCAST',
-                desafioId: desafioId,
-                desafianteNome: desafianteNome,
-                escolaId: escolaId || 'DEFAULT',
-                minutos: minutos || 10
+                desafioId,
+                desafianteNome,
+                escolaId,
+                minutos: parseInt(minutos, 10) || 10
             });
         }
 
@@ -86,15 +123,17 @@ router.post('/desafio-aleatorio', verificarToken, async (req, res) => {
     }
 });
 
-// 🚀 CORREÇÃO 2: Cria a Sala e emite o Raio Trator (ARENA_MATCH_ENCONTRADO)
 router.post('/desafio-aleatorio/aceitar', verificarToken, async (req, res) => {
     try {
-        const { desafioId, desafiadoNome, escolaId } = req.body;
+        limparDesafiosExpirados();
+        const { desafioId, desafiadoNome } = req.body || {};
+        const escolaId = obterEscolaArena(req);
         const db = await connectDB();
-        
+
         const desafio = global.desafiosAtivos[desafioId];
-        if (!desafio) return res.status(404).json({ error: 'Este desafio já expirou ou não existe.' });
-        
+        if (!desafio || desafio.escolaId !== escolaId) {
+            return res.status(404).json({ error: 'Este desafio já expirou ou não pertence à sua instituição.' });
+        }
         if (desafio.status === 'aceito') {
             return res.status(400).json({ error: 'Alguém foi mais rápido e já aceitou este desafio! 🏃💨' });
         }
@@ -102,24 +141,23 @@ router.post('/desafio-aleatorio/aceitar', verificarToken, async (req, res) => {
         desafio.status = 'aceito';
         desafio.desafiado = desafiadoNome;
 
-        const userDesafiado = await db.collection('usuarios').findOne({ $or: [{nome: desafiadoNome}, {login: desafiadoNome}] });
-        const userDesafiante = await db.collection('usuarios').findOne({ $or: [{nome: desafio.desafiante}, {login: desafio.desafiante}] });
+        const userDesafiado = await db.collection('usuarios').findOne({ escolaId, $or: [{ nome: desafiadoNome }, { login: desafiadoNome }] });
+        const userDesafiante = await db.collection('usuarios').findOne({ escolaId, $or: [{ nome: desafio.desafiante }, { login: desafio.desafiante }] });
 
         const salaId = 'rnd-match-' + Date.now();
-        // 🚀 O NOVO SORTEADOR (null significa nível aleatório para PvP)
         const cenarioSorteado = sortearCenarioNivelado(null);
 
         const novaSala = {
             id: salaId,
-            escolaId: escolaId || 'DEFAULT',
+            escolaId,
             tipo: 'desafio_aleatorio',
             status: 'em_curso',
             jogador1: { id: userDesafiante?.id || null, nome: desafio.desafiante },
             jogador2: { id: userDesafiado?.id || null, nome: desafiadoNome },
             limiteMinutos: desafio.minutos,
             iniciadoEm: new Date().toISOString(),
-            cenario: "⚡ COMBATE ALEATÓRIO RÁPIDO ⚡\n" + cenarioSorteado.t, // Puxa o texto (.t)
-            cenarioObj: cenarioSorteado, // 🚀 Guarda o objeto rico
+            cenario: '⚡ COMBATE ALEATÓRIO RÁPIDO ⚡\n' + cenarioSorteado.t,
+            cenarioObj: cenarioSorteado,
             historico: []
         };
 
@@ -128,49 +166,48 @@ router.post('/desafio-aleatorio/aceitar', verificarToken, async (req, res) => {
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'DESAFIO_ALEATORIO_FECHADO',
-                desafioId: desafioId,
+                desafioId,
                 desafianteNome: desafio.desafiante,
-                desafiadoNome: desafiadoNome,
-                escolaId: escolaId || 'DEFAULT'
+                desafiadoNome,
+                escolaId
             });
 
             global.workspaceStream.emit('evento_realtime', {
                 type: 'ARENA_MATCH_ENCONTRADO',
                 destinatarios: [desafio.desafiante, desafiadoNome],
-                destinatariosIds: [userDesafiante?.id, userDesafiado?.id], 
-                salaId: salaId,
+                destinatariosIds: [userDesafiante?.id, userDesafiado?.id].filter(Boolean),
+                salaId,
                 limiteMinutos: novaSala.limiteMinutos,
                 cenario: novaSala.cenario,
-                cenarioObj: cenarioSorteado, // 🚀 Envia o objeto rico para o Frontend
-                escolaId: escolaId || 'DEFAULT'
+                cenarioObj: cenarioSorteado,
+                escolaId
             });
         }
 
-        res.json({ success: true, desafianteNome: desafio.desafiante, salaId: salaId });
+        res.json({ success: true, desafianteNome: desafio.desafiante, salaId });
     } catch (e) {
         res.status(500).json({ error: 'Erro ao processar aceitação.' });
     }
 });
 
-// 🚀 DESAFIO DIRETO A PARTIR DO CARTÃO DO FEED (10 MINUTOS)
 router.post('/desafio-direto', verificarToken, async (req, res) => {
     try {
-        const { desafiadoNome, desafianteNome, escolaId, minutos, postId } = req.body;
+        const { desafiadoNome, desafianteNome, minutos, postId } = req.body || {};
+        const escolaId = obterEscolaArena(req);
         if (!desafiadoNome || !desafianteNome) {
             return res.status(400).json({ error: 'Dados do desafio incompletos.' });
         }
 
         const salaId = 'dir_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
-
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'ARENA_DESAFIO_DIRETO',
-                salaId: salaId,
-                desafianteNome: desafianteNome,
+                salaId,
+                desafianteNome,
                 destinatarios: [desafiadoNome],
                 minutos: parseInt(minutos, 10) || 10,
                 postId: postId || null,
-                escolaId: escolaId || 'DEFAULT'
+                escolaId
             });
         }
 
@@ -182,39 +219,45 @@ router.post('/desafio-direto', verificarToken, async (req, res) => {
 
 router.post('/desafio-direto/aceitar', verificarToken, async (req, res) => {
     try {
-        const { salaId, desafiadoNome, desafianteNome, escolaId, minutos, postId } = req.body;
+        const { salaId, desafiadoNome, desafianteNome, minutos, postId } = req.body || {};
+        const escolaId = obterEscolaArena(req);
         const db = await connectDB();
 
-        const userDesafiado = await db.collection('usuarios').findOne({ $or: [{ nome: desafiadoNome }, { login: desafiadoNome }] });
-        const userDesafiante = await db.collection('usuarios').findOne({ $or: [{ nome: desafianteNome }, { login: desafianteNome }] });
+        const userDesafiado = await db.collection('usuarios').findOne({ escolaId, $or: [{ nome: desafiadoNome }, { login: desafiadoNome }] });
+        const userDesafiante = await db.collection('usuarios').findOne({ escolaId, $or: [{ nome: desafianteNome }, { login: desafianteNome }] });
 
         const salaIdFinal = salaId || ('dir_match_' + Date.now());
         const cenarioSorteado = sortearCenarioNivelado(null);
 
         const novaSala = {
             id: salaIdFinal,
-            escolaId: escolaId || 'DEFAULT',
+            escolaId,
             tipo: 'desafio_direto',
             status: 'em_curso',
             jogador1: { id: userDesafiante?.id || null, nome: desafianteNome },
             jogador2: { id: userDesafiado?.id || null, nome: desafiadoNome },
             limiteMinutos: parseInt(minutos, 10) || 10,
             iniciadoEm: new Date().toISOString(),
-            cenario: "⚔️ DUELO DIRETO DO FEED ⚔️\n" + cenarioSorteado.t,
+            cenario: '⚔️ DUELO DIRETO DO FEED ⚔️\n' + cenarioSorteado.t,
             cenarioObj: cenarioSorteado,
             historico: []
         };
 
         await db.collection('workspace_arenas').insertOne(novaSala);
 
-        // Se veio de um post de desafio no Feed, remove o post antigo para ninguém mais clicar num duelo já iniciado
+        // 🛡️ Só remove o post se pertencer à mesma escola E tiver sido publicado por um dos duelistas
         if (postId) {
-            await db.collection('workspace_posts').deleteOne({ id: String(postId) });
-            if (global.workspaceStream) {
+            const autoresValidos = [desafianteNome, desafiadoNome].filter(Boolean);
+            const delRes = await db.collection('workspace_posts').deleteOne({
+                id: String(postId),
+                escolaId,
+                autorNome: { $in: autoresValidos }
+            });
+            if (delRes.deletedCount > 0 && global.workspaceStream) {
                 global.workspaceStream.emit('evento_realtime', {
                     type: 'POST_APAGADO',
                     postId: String(postId),
-                    escolaId: escolaId || 'DEFAULT'
+                    escolaId
                 });
             }
         }
@@ -228,7 +271,7 @@ router.post('/desafio-direto/aceitar', verificarToken, async (req, res) => {
                 limiteMinutos: novaSala.limiteMinutos,
                 cenario: novaSala.cenario,
                 cenarioObj: cenarioSorteado,
-                escolaId: escolaId || 'DEFAULT'
+                escolaId
             });
         }
 
@@ -258,7 +301,7 @@ router.post('/desafio-direto/recusar', verificarToken, async (req, res) => {
 router.post('/grupo-livre/criar', verificarToken, async (req, res) => {
     try {
         const { alunoId, alunoNome, colegasNomes = [], escolaId, limiteMinutos } = req.body;
-        const escolaAlvo = escolaId || 'DEFAULT';
+        const escolaAlvo = obterEscolaArena(req);
         const db = await connectDB();
 
         const listaNomesLimpa = Array.isArray(colegasNomes)
@@ -277,15 +320,15 @@ router.post('/grupo-livre/criar', verificarToken, async (req, res) => {
             const regexExato = new RegExp(`^\\s*${esc}\\s*$`, 'i');
             const regexParcial = new RegExp(esc, 'i');
 
-            let u = await db.collection('usuarios').findOne({ $or: [{ nome: regexExato }, { login: regexExato }] });
-            let a = await db.collection('alunos').findOne({ $or: [{ nome: regexExato }, { login: regexExato }] });
+            let u = await db.collection('usuarios').findOne({ escolaId: escolaAlvo, $or: [{ nome: regexExato }, { login: regexExato }] });
+            let a = await db.collection('alunos').findOne({ escolaId: escolaAlvo, $or: [{ nome: regexExato }, { login: regexExato }] });
 
             if (!u && !a) {
-                u = await db.collection('usuarios').findOne({ $or: [{ nome: regexParcial }, { login: regexParcial }] });
-                if (!u) a = await db.collection('alunos').findOne({ $or: [{ nome: regexParcial }, { login: regexParcial }] });
+                u = await db.collection('usuarios').findOne({ escolaId: escolaAlvo, $or: [{ nome: regexParcial }, { login: regexParcial }] });
+                if (!u) a = await db.collection('alunos').findOne({ escolaId: escolaAlvo, $or: [{ nome: regexParcial }, { login: regexParcial }] });
             }
             if (!u && a) {
-                u = await db.collection('usuarios').findOne({ $or: [{ alunoRefId: String(a.id) }, { id: String(a.id) }] });
+                u = await db.collection('usuarios').findOne({ escolaId: escolaAlvo, $or: [{ alunoRefId: String(a.id) }, { id: String(a.id) }] });
             }
 
             if (u || a) {
@@ -459,17 +502,12 @@ router.post('/solo', verificarToken, async (req, res) => {
 router.get('/guerreiros', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const usuarios = await db.collection('usuarios').find({}).toArray();
-        const alunos = await db.collection('alunos').find({}).toArray();
-
-        const ehAlunoAtivo = (aluno) => {
-            if (!aluno) return false;
-            const st = String(aluno.status || 'Ativo').trim().toLowerCase();
-            if (st.includes('cancel') || st.includes('tranc') || st.includes('exclu') || st.includes('inativ') || st.includes('desist')) {
-                return false;
-            }
-            return st === 'ativo' || st === '';
-        };
+        const escolaId = obterEscolaArena(req);
+        const [usuarios, alunos] = await Promise.all([
+            db.collection('usuarios').find({ escolaId }).toArray(),
+            db.collection('alunos').find({ escolaId }).toArray()
+        ]);
+        const ehAlunoAtivo = ehAlunoAtivoArena;
 
         const idsAlunosInativos = new Set(
             alunos.filter(a => !ehAlunoAtivo(a)).map(a => String(a.id))
@@ -529,12 +567,12 @@ router.get('/guerreiros', verificarToken, async (req, res) => {
 // 1. Rota para Procurar Duelo Aleatório
 router.post('/procurar', verificarToken, async (req, res) => {
     try {
-        const { alunoId, alunoNome, escolaId, limiteMinutos } = req.body;
-        const escolaAlvo = escolaId || 'DEFAULT';
+        const { alunoId, alunoNome, limiteMinutos } = req.body;
+        const escolaAlvo = obterEscolaArena(req);
         const db = await connectDB();
-        
+
         const salaEspera = await db.collection('workspace_arenas').findOne({
-            escolaId: { $in: [escolaAlvo, 'DEFAULT'] }, tipo: 'aleatorio', status: 'aguardando', 'jogador1.id': { $ne: alunoId }
+            escolaId: escolaAlvo, tipo: 'aleatorio', status: 'aguardando', 'jogador1.id': { $ne: alunoId }
         });
 
         if (salaEspera) {
@@ -542,13 +580,13 @@ router.post('/procurar', verificarToken, async (req, res) => {
 
             await db.collection('workspace_arenas').updateOne(
                 { id: salaEspera.id },
-                { $set: { 
-                    status: 'em_curso', 
+                { $set: {
+                    status: 'em_curso',
                     jogador2: { id: alunoId, nome: alunoNome },
                     iniciadoEm: new Date().toISOString(),
                     cenario: cenarioSorteado.t,
                     cenarioObj: cenarioSorteado
-                }}
+                } }
             );
 
             if (global.workspaceStream) {
@@ -568,7 +606,7 @@ router.post('/procurar', verificarToken, async (req, res) => {
             const novaSala = {
                 id: crypto.randomUUID(), escolaId: escolaAlvo, tipo: 'aleatorio', status: 'aguardando',
                 jogador1: { id: alunoId, nome: alunoNome }, jogador2: null,
-                limiteMinutos: parseInt(limiteMinutos) || 50, criadoEm: new Date().toISOString()
+                limiteMinutos: parseInt(limiteMinutos, 10) || 50, criadoEm: new Date().toISOString()
             };
             await db.collection('workspace_arenas').insertOne(novaSala);
             return res.status(201).json({ success: true, salaId: novaSala.id, mensagem: 'A aguardar oponente...' });
@@ -576,51 +614,53 @@ router.post('/procurar', verificarToken, async (req, res) => {
     } catch (error) { res.status(500).json({ error: 'Erro ao aceder à Arena.' }); }
 });
 
-// 2. Rota para Convidar um Colega Específico (Blindada com Cruzamento Usuarios + Alunos e EscolaId Default)
+// 2. Rota para Convidar um Colega Específico (Isolada por Escola)
 router.post('/convidar', verificarToken, async (req, res) => {
     try {
-        const { alunoId, alunoNome, colegaNome, escolaId, limiteMinutos } = req.body;
-        const escolaAlvo = escolaId || 'DEFAULT';
+        const { alunoId, alunoNome, colegaNome, limiteMinutos } = req.body;
+        const escolaAlvo = obterEscolaArena(req);
         const db = await connectDB();
 
         const nomeBusca = String(colegaNome || '').trim();
         if (!nomeBusca) return res.status(400).json({ error: 'Informe o nome do colega.' });
 
-        const nomeEscapado = nomeBusca.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const nomeEscapado = escapeRegexArena(nomeBusca);
         const regexExato = new RegExp(`^\\s*${nomeEscapado}\\s*$`, 'i');
         const regexParcial = new RegExp(nomeEscapado, 'i');
 
-        // 1. Procura primeiro por correspondência exata em usuarios e alunos
         let userConta = await db.collection('usuarios').findOne({
+            escolaId: escolaAlvo,
             $or: [{ nome: regexExato }, { login: regexExato }, { id: nomeBusca }]
         });
         let fichaAluno = await db.collection('alunos').findOne({
+            escolaId: escolaAlvo,
             $or: [{ nome: regexExato }, { login: regexExato }, { id: nomeBusca }]
         });
 
-        // 2. Se não achou exato, procura por correspondência parcial
         if (!userConta && !fichaAluno) {
             userConta = await db.collection('usuarios').findOne({
+                escolaId: escolaAlvo,
                 $or: [{ nome: regexParcial }, { login: regexParcial }]
             });
             if (!userConta) {
                 fichaAluno = await db.collection('alunos').findOne({
+                    escolaId: escolaAlvo,
                     $or: [{ nome: regexParcial }, { login: regexParcial }]
                 });
             }
         }
 
-        // 3. Se achou apenas a ficha do aluno, localiza a conta de login correspondente em 'usuarios'
         if (!userConta && fichaAluno) {
             userConta = await db.collection('usuarios').findOne({
+                escolaId: escolaAlvo,
                 $or: [
                     { alunoRefId: String(fichaAluno.id) },
                     { id: String(fichaAluno.id) },
-                    ...(fichaAluno.login ? [{ login: new RegExp(`^\\s*${String(fichaAluno.login).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') }] : [])
+                    ...(fichaAluno.login ? [{ login: new RegExp(`^\\s*${escapeRegexArena(fichaAluno.login)}\\s*$`, 'i') }] : [])
                 ]
             });
         } else if (userConta && !fichaAluno && userConta.alunoRefId) {
-            fichaAluno = await db.collection('alunos').findOne({ id: String(userConta.alunoRefId) });
+            fichaAluno = await db.collection('alunos').findOne({ id: String(userConta.alunoRefId), escolaId: escolaAlvo });
         }
 
         const userAlvo = userConta || fichaAluno;
@@ -651,7 +691,7 @@ router.post('/convidar', verificarToken, async (req, res) => {
             status: 'aguardando',
             jogador1: { id: String(alunoId), nome: alunoNome },
             jogador2: { id: idPrincipalAlvo, nome: nomeColegaReal },
-            limiteMinutos: parseInt(limiteMinutos) || 50,
+            limiteMinutos: parseInt(limiteMinutos, 10) || 50,
             criadoEm: new Date().toISOString()
         };
 
@@ -743,7 +783,7 @@ router.post('/:salaId/ajuda', verificarToken, async (req, res) => {
         `;
 
         const Groq = require('groq-sdk');
-        const groq = new Groq({ apiKey: process.env.GROQ_API_KEY.trim() });
+        const groq = obterClienteGroqArena();
         const completion = await groq.chat.completions.create({
             messages: [{ role: 'user', content: promptIA }],
             model: 'openai/gpt-oss-120b',
@@ -751,7 +791,7 @@ router.post('/:salaId/ajuda', verificarToken, async (req, res) => {
             response_format: { type: 'json_object' }
         });
 
-        const resposta = JSON.parse(completion.choices[0].message.content);
+        const resposta = parseJsonGroqArena(completion.choices[0].message.content);
         res.status(200).json({ success: true, sugestoes: resposta.sugestoes });
     } catch (error) {
         console.error("Erro no Socorro da IA:", error);
@@ -765,7 +805,7 @@ router.post('/:salaId/ajuda', verificarToken, async (req, res) => {
 async function intervirComoMestre(sala, escolaId) {
     try {
         const Groq = require('groq-sdk');
-        const groq = new Groq({ apiKey: process.env.GROQ_API_KEY.trim() });
+        const groq = obterClienteGroqArena();
         const db = await connectDB();
         let dialogo = '';
         
@@ -849,7 +889,7 @@ router.post('/:salaId/falar', verificarToken, async (req, res) => {
 async function responderComoIA(sala, escolaId) {
     try {
         const Groq = require('groq-sdk');
-        const groq = new Groq({ apiKey: process.env.GROQ_API_KEY.trim() });
+        const groq = obterClienteGroqArena();
         let dialogo = '';
         
         // Pega no máximo nas últimas 15 mensagens para manter o contexto rápido e barato
@@ -915,7 +955,7 @@ async function responderComoIA(sala, escolaId) {
 async function gerarFeedbackEmergencia(dialogo, nomeJogador) {
     try {
         const Groq = require('groq-sdk');
-        const groq = new Groq({ apiKey: process.env.GROQ_API_KEY.trim() });
+        const groq = obterClienteGroqArena();
         const prompt = `Atue como um professor de inglês. Leia este diálogo:\n\n${dialogo}\n\nO aluno "${nomeJogador}" participou. Escreva UMA ÚNICA FRASE curta em português dando uma dica gramatical útil ou corrigindo um erro que ele cometeu no diálogo. Não use aspas. Seja motivador.`;
         const completion = await groq.chat.completions.create({ messages: [{ role: 'user', content: prompt }], model: 'openai/gpt-oss-120b', temperature: 0.4 });
         return completion.choices[0].message.content.trim();
@@ -966,14 +1006,14 @@ router.post('/:salaId/avaliar', verificarToken, async (req, res) => {
         // 🚀 PROTEÇÃO SALVA-VIDAS CONTRA QUEDAS DA IA
         try {
             const Groq = require('groq-sdk');
-            const groq = new Groq({ apiKey: process.env.GROQ_API_KEY.trim() });
+            const groq = obterClienteGroqArena();
             const completion = await groq.chat.completions.create({
                 messages: [{ role: 'user', content: promptIA }], 
                 model: 'openai/gpt-oss-120b', // 🚀 Unificado para evitar erros de limite de taxa 
                 temperature: 0.2, 
                 response_format: { type: 'json_object' }
             });
-            resultadoAvaliacao = JSON.parse(completion.choices[0].message.content); 
+            resultadoAvaliacao = parseJsonGroqArena(completion.choices[0].message.content); 
         } catch (iaError) {
             console.error("🚨 Erro na Groq durante a avaliação:", iaError);
             // Fallback elegante para destravar os alunos em caso de falha da IA!
@@ -1066,23 +1106,23 @@ router.post('/:salaId/escolher-papel', verificarToken, async (req, res) => {
         const sala = await db.collection('workspace_arenas').findOne({ id: salaId });
         if (!sala) return res.status(404).json({ error: 'Sala não encontrada.' });
 
-        const isJogador1 = sala.jogador1.id === alunoId;
+        const isJogador1 = Boolean(sala.jogador1 && String(sala.jogador1.id) === String(alunoId));
+        if (!isJogador1 && !sala.jogador2) {
+            return res.status(200).json({ success: true, papel: papelEscolhido });
+        }
 
-        // 1. Grava a escolha do aluno APENAS para ele próprio
-        let updateDoc = { $set: { papeisDefinidos: true } }; 
+        const updateDoc = { $set: { papeisDefinidos: true } };
         updateDoc.$set[isJogador1 ? 'jogador1.papel' : 'jogador2.papel'] = papelEscolhido;
 
-        // 🚀 MODO SOLO: Apenas se for contra a IA é que o servidor atribui o papel restante imediatamente
         if (sala.tipo === 'solo') {
             updateDoc.$set[isJogador1 ? 'jogador2.papel' : 'jogador1.papel'] = papelRestante;
         }
 
         await db.collection('workspace_arenas').updateOne({ id: salaId }, updateDoc);
 
-        // 2. Verifica se agora AMBOS os jogadores já têm papel
         const salaAtualizada = await db.collection('workspace_arenas').findOne({ id: salaId });
-        const j1Pronto = !!salaAtualizada.jogador1.papel;
-        const j2Pronto = !!salaAtualizada.jogador2.papel;
+        const j1Pronto = Boolean(salaAtualizada?.jogador1?.papel);
+        const j2Pronto = Boolean(salaAtualizada?.jogador2?.papel);
 
         if (j1Pronto && j2Pronto) {
             // 🎯 TIRO DE PARTIDA! Ambos escolheram. O Servidor liberta a Arena.
@@ -1120,7 +1160,7 @@ router.post('/traduzir', verificarToken, async (req, res) => {
         if (!texto) return res.status(400).json({ error: 'Texto não fornecido.' });
 
         const Groq = require('groq-sdk');
-        const groq = new Groq({ apiKey: process.env.GROQ_API_KEY.trim() });
+        const groq = obterClienteGroqArena();
 
         const promptIA = `
         Aja como um dicionário e guia de pronúncia de inglês para falantes de português (Portugal e Brasil).
@@ -1144,7 +1184,7 @@ router.post('/traduzir', verificarToken, async (req, res) => {
             response_format: { type: 'json_object' }
         });
 
-        const resposta = JSON.parse(completion.choices[0].message.content.trim());
+        const resposta = parseJsonGroqArena(completion.choices[0].message.content);
         res.status(200).json({ success: true, ...resposta });
 
     } catch (error) {

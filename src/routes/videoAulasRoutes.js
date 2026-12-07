@@ -12,7 +12,6 @@ const os = require('os');
 // ⚙️ PARÂMETROS AJUSTÁVEIS
 const LIMITE_MB_VIDEO = 800;
 const PASTA_NUVEM_VIDEOS = 'workspace_video_aulas';
-const SEGREDO_LINK_LIVE = process.env.JWT_SECRET || 'playclass_meet_crypto_key_2026';
 const JANELA_PRESENCA_LIVE_MS = 65 * 1000;
 
 // 🧹 Remove participantes cujo último sinal de vida (heartbeat) já expirou
@@ -25,14 +24,14 @@ function limparParticipantesExpirados(lista, agoraMs = Date.now()) {
     });
 }
 
-// 🛡️ Filtro de Alunos Ativos
+// 🛡️ Filtro de Alunos Ativos + Assinantes WorkSpace
 const ehAlunoAtivo = (aluno) => {
     if (!aluno) return false;
     const st = String(aluno.status || 'Ativo').trim().toLowerCase();
     if (st.includes('cancel') || st.includes('tranc') || st.includes('exclu') || st.includes('inativ') || st.includes('desist')) {
         return false;
     }
-    return st === 'ativo' || st === '';
+    return st === 'ativo' || st === '' || st === 'assinante workspace';
 };
 
 const normalizarTexto = (str) => String(str || '').normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
@@ -45,7 +44,9 @@ function obterEscolaIdSeguro(req) {
 // 🔐 Gerador de Token Único Criptografado para Links Diretos de Live
 const gerarTokenLiveCriptografado = (escolaId, destino) => {
     const semente = `${escolaId}_${destino}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
-    const hash = crypto.createHmac('sha256', SEGREDO_LINK_LIVE).update(semente).digest('hex').slice(0, 22);
+    const segredoLive = process.env.JWT_SECRET;
+    if (!segredoLive) throw new Error('JWT_SECRET não configurado no servidor.');
+    const hash = crypto.createHmac('sha256', segredoLive).update(semente).digest('hex').slice(0, 22);
     return `lvk_${hash}`;
 };
 
@@ -274,8 +275,12 @@ function itemLiberadoParaTurmasDoAluno(item, turmasDoAlunoNorm, userIdsAluno = [
 // ============================================================================
 // 1. ASSINATURA DIRETA CLOUDINARY + UPLOAD DE VÍDEO-AULAS
 // ============================================================================
-router.get('/assinatura-upload', verificarToken, (req, res) => {
+router.get('/assinatura-upload', verificarToken, async (req, res) => {
     try {
+        const db = await connectDB();
+        const podeUpload = await verificarSeEhProfessorOuGestor(db, req);
+        if (!podeUpload) return res.status(403).json({ success: false, error: 'Apenas Professores e Gestores podem enviar vídeo-aulas.' });
+
         const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
         const apiKey = process.env.CLOUDINARY_API_KEY;
         const apiSecret = process.env.CLOUDINARY_API_SECRET;
@@ -294,7 +299,15 @@ router.get('/assinatura-upload', verificarToken, (req, res) => {
     }
 });
 
-router.post('/upload-video', verificarToken, (req, res) => {
+router.post('/upload-video', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const podeUpload = await verificarSeEhProfessorOuGestor(db, req);
+        if (!podeUpload) return res.status(403).json({ error: 'Apenas Professores e Gestores podem enviar vídeo-aulas.' });
+    } catch (e) {
+        return res.status(500).json({ error: 'Erro ao verificar permissão de upload.' });
+    }
+
     const processador = uploadVideo.single('video');
     processador(req, res, async (err) => {
         if (res.headersSent) return;
@@ -396,7 +409,7 @@ router.get('/catalogo', verificarToken, async (req, res) => {
 
         const liveAtivaParaUsuario = livesAtivas.find(lv => {
             if (isGestorOuProf) return true;
-            return itemLiberadoParaTurmasDoAluno(lv, minhasTurmasNorm, [meusIdsVinculados]);
+            return itemLiberadoParaTurmasDoAluno(lv, minhasTurmasNorm, meusIdsVinculados);
         }) || null;
 
         // 🔒 BLINDADO: Apenas turmas da própria escola do gestor/professor!
@@ -1117,7 +1130,11 @@ router.post('/live/evento', verificarToken, async (req, res) => {
         const escolaId = obterEscolaIdSeguro(req);
         const db = await connectDB();
 
+        const isProfEvento = await verificarSeEhProfessorOuGestor(db, req);
         if (b.subtipo === 'PROJETAR_LOUSA') {
+            if (!isProfEvento) {
+                return res.status(403).json({ error: 'Apenas o Professor pode projetar ou encerrar a lousa.' });
+            }
             await db.collection('workspace_video_lives').updateMany(
                 { escolaId, ativa: true },
                 { $set: { lousaProjetada: Boolean(b.lousaAtiva) } }
@@ -1170,9 +1187,9 @@ router.post('/live/evento', verificarToken, async (req, res) => {
                 id: b.id || ('ev_' + crypto.randomUUID()),
                 salaCodigo: b.salaCodigo || '',
                 subtipo: b.subtipo || 'CHAT',
-                autorId: b.autorId || '',
-                autorNome: b.autorNome || 'Participante',
-                autorRole: b.autorRole || 'aluno',
+                autorId: String(req.userId || b.autorId || ''),
+                autorNome: b.autorNome || req.usuarioNome || 'Participante',
+                autorRole: isProfEvento ? (b.autorRole || 'professor') : 'aluno',
                 peerId: b.peerId || '',
                 texto: b.texto || '',
                 emoji: b.emoji || '',
@@ -1201,7 +1218,8 @@ router.post('/live/presenca', verificarToken, async (req, res) => {
         const userId = String(req.userId || b.userId || '').trim();
         const peerId = String(b.peerId || '').trim();
         const nome = String(b.nome || 'Participante').trim();
-        const role = String(b.role || 'aluno').toLowerCase();
+        const isProfPresenca = await verificarSeEhProfessorOuGestor(db, req);
+        const role = isProfPresenca ? String(b.role || 'professor').toLowerCase() : 'aluno';
 
         const live = await db.collection('workspace_video_lives').findOne({
             escolaId,

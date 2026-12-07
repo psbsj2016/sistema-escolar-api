@@ -1,5 +1,5 @@
 // ============================================================================
-// 🧠 PTT AI ENGINE 2.5 - CÉREBRO HÍBRIDO COM MEMÓRIA ETERNA EM NUVEM (MONGODB)
+// 🧠 PTT AI ENGINE 2.6 - CÉREBRO HÍBRIDO COM MEMÓRIA ETERNA EM NUVEM (MONGODB)
 // ============================================================================
 const natural = require('natural');
 const fs = require('fs');
@@ -12,12 +12,14 @@ const RESPONSES_PATH = path.join(__dirname, 'ptt_responses.json');
 const CORRECTIONS_PATH = path.join(__dirname, 'ptt_corrections.json');
 const DOC_MEMORIA_ID = 'PTT_AI_MEMORIA_MESTRA';
 
+const escapeRegex = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 class PttAIEngine {
     constructor() {
         this.classifier = new natural.BayesClassifier();
         this.isTrained = false;
-        this.respostas = {}; 
-        this.correcoes = {}; 
+        this.respostas = {};
+        this.correcoes = {};
         this.exemplosTreino = [];
     }
 
@@ -57,15 +59,13 @@ class PttAIEngine {
         this.correcoes = { ...padroes.correcoes };
         this.exemplosTreino = [...padroes.exemplosTreino];
 
-        // 1. Tenta carregar primeiro dos ficheiros locais (se existirem)
         if (fs.existsSync(RESPONSES_PATH)) {
-            try { this.respostas = { ...this.respostas, ...JSON.parse(fs.readFileSync(RESPONSES_PATH, 'utf8')) }; } catch(e) {}
+            try { this.respostas = { ...this.respostas, ...JSON.parse(fs.readFileSync(RESPONSES_PATH, 'utf8')) }; } catch (e) {}
         }
         if (fs.existsSync(CORRECTIONS_PATH)) {
-            try { this.correcoes = { ...this.correcoes, ...JSON.parse(fs.readFileSync(CORRECTIONS_PATH, 'utf8')) }; } catch(e) {}
+            try { this.correcoes = { ...this.correcoes, ...JSON.parse(fs.readFileSync(CORRECTIONS_PATH, 'utf8')) }; } catch (e) {}
         }
 
-        // 2. Carrega e sincroniza com a Memória Eterna no MongoDB (sobrevive a deploys no Render!)
         try {
             const db = await connectDB();
             const docNuvem = await db.collection('workspace_ingles_data').findOne({ escolaId: DOC_MEMORIA_ID });
@@ -79,19 +79,23 @@ class PttAIEngine {
                 await this.salvarNaNuvem();
             }
         } catch (errDB) {
-            console.warn("⚠️ Ptt AI: A usar memória local (MongoDB ainda a conectar).");
+            console.warn('⚠️ Ptt AI: A usar memória local (MongoDB ainda a conectar).');
         }
 
-        // 3. Reconstrói e treina o classificador Bayesiano com todos os exemplos
+        // Limpa eventuais chaves vazias gravadas anteriormente
+        Object.keys(this.correcoes).forEach(k => {
+            if (!String(k || '').trim()) delete this.correcoes[k];
+        });
+
         this.classifier = new natural.BayesClassifier();
         this.exemplosTreino.forEach(item => {
             if (item && item.frase && item.categoria) {
-                this.classifier.addDocument(item.frase.toLowerCase(), item.categoria);
+                this.classifier.addDocument(String(item.frase).toLowerCase(), String(item.categoria));
             }
         });
 
         await this.treinar();
-        console.log("🧠 Ptt AI 2.5: Cérebro Híbrido + Memória na Nuvem inicializados!");
+        console.log('🧠 Ptt AI 2.6: Cérebro Híbrido + Memória na Nuvem inicializados!');
     }
 
     async salvarNaNuvem() {
@@ -99,18 +103,18 @@ class PttAIEngine {
             const db = await connectDB();
             await db.collection('workspace_ingles_data').updateOne(
                 { escolaId: DOC_MEMORIA_ID },
-                { 
-                    $set: { 
-                        respostas: this.respostas, 
-                        correcoes: this.correcoes, 
+                {
+                    $set: {
+                        respostas: this.respostas,
+                        correcoes: this.correcoes,
                         exemplosTreino: this.exemplosTreino,
                         ultimaAtualizacao: new Date().toISOString()
-                    } 
+                    }
                 },
                 { upsert: true }
             );
         } catch (e) {
-            console.error("🚨 Erro ao guardar cérebro da Ptt AI no MongoDB:", e);
+            console.error('🚨 Erro ao guardar cérebro da Ptt AI no MongoDB:', e);
         }
     }
 
@@ -134,8 +138,11 @@ class PttAIEngine {
     }
 
     async ensinarNovaFrase(frase, categoria, respostaDesejada) {
-        const fraseLimpa = String(frase).toLowerCase().trim();
-        const catLimpa = String(categoria).toLowerCase().trim();
+        const fraseLimpa = String(frase || '').toLowerCase().trim();
+        const catLimpa = String(categoria || '').toLowerCase().trim();
+        if (!fraseLimpa || !catLimpa) {
+            throw new Error('Frase e categoria válidas são obrigatórias.');
+        }
 
         this.classifier.addDocument(fraseLimpa, catLimpa);
         const jaExiste = this.exemplosTreino.some(e => e.frase === fraseLimpa && e.categoria === catLimpa);
@@ -143,10 +150,10 @@ class PttAIEngine {
             this.exemplosTreino.push({ frase: fraseLimpa, categoria: catLimpa });
         }
 
-        if (respostaDesejada && respostaDesejada.trim() !== '') {
+        if (respostaDesejada && String(respostaDesejada).trim() !== '') {
             if (!this.respostas[catLimpa]) this.respostas[catLimpa] = [];
-            if (!this.respostas[catLimpa].includes(respostaDesejada.trim())) {
-                this.respostas[catLimpa].push(respostaDesejada.trim());
+            if (!this.respostas[catLimpa].includes(String(respostaDesejada).trim())) {
+                this.respostas[catLimpa].push(String(respostaDesejada).trim());
             }
         }
 
@@ -156,42 +163,50 @@ class PttAIEngine {
     }
 
     async ensinarCorrecao(erro, certo) {
-        const erroLimpo = String(erro).toLowerCase().replace(/[^a-z0-9 ]/g, '').trim();
-        this.correcoes[erroLimpo] = String(certo).trim();
+        const erroLimpo = String(erro || '').toLowerCase().replace(/[^a-z0-9 ]/g, '').trim();
+        const certoLimpo = String(certo || '').trim();
+        if (!erroLimpo || erroLimpo.length < 2 || !certoLimpo) {
+            throw new Error('Informe um termo de erro válido (mínimo 2 caracteres alfanuméricos) e a correção.');
+        }
+
+        this.correcoes[erroLimpo] = certoLimpo;
         try {
             fs.writeFileSync(CORRECTIONS_PATH, JSON.stringify(this.correcoes, null, 2));
         } catch (e) {}
         await this.salvarNaNuvem();
-        return `A Ptt AI agora vai bloquear permanentemente "${erro}" e exigir "${certo}".`;
+        return `A Ptt AI agora vai bloquear permanentemente "${erroLimpo}" e exigir "${certoLimpo}".`;
     }
 
     extrairTema(frase) {
-        let limpa = frase.toLowerCase();
+        let limpa = String(frase || '').toLowerCase();
         const ruido = [
-            'i think that', 'i believe that', 'i agree with', 'i completely agree that', 
-            'i disagree with', 'i dont think', 'because', 'yes', 'no', 'absolutely', 
+            'i think that', 'i believe that', 'i agree with', 'i completely agree that',
+            'i disagree with', 'i dont think', 'because', 'yes', 'no', 'absolutely',
             'in my opinion', 'to me', 'i love', 'i like', 'i hate'
         ];
         ruido.forEach(termo => { limpa = limpa.replace(new RegExp(`\\b${termo}\\b`, 'gi'), ''); });
         limpa = limpa.replace(/[^a-z0-9 ]/g, '').trim();
-        return limpa.length > 2 ? limpa : "this topic";
+        return limpa.length > 2 ? limpa : 'this topic';
     }
 
     async pensar(fraseDoAluno, historico = []) {
-        if (!this.isTrained) return { intencaoDetetada: 'unknown', resposta: "I am still learning..." };
+        if (!this.isTrained) return { intencaoDetetada: 'unknown', resposta: 'I am still learning...' };
 
-        const textoNormalizado = fraseDoAluno.toLowerCase();
+        const fraseSegura = String(fraseDoAluno || '').trim();
+        const textoNormalizado = fraseSegura.toLowerCase();
         const textoSemPontuacao = textoNormalizado.replace(/[^a-z0-9 ]/g, '');
 
         // 🛡️ CAMADA 1: O OLHEIRO ORTOGRÁFICO (REGRAS DO PROFESSOR)
         for (const [erro, certo] of Object.entries(this.correcoes)) {
-            const regexErro = new RegExp(`\\b${erro}\\b`, 'i');
-            
+            const erroSeguro = String(erro || '').trim();
+            if (!erroSeguro) continue;
+            const regexErro = new RegExp(`\\b${escapeRegex(erroSeguro)}\\b`, 'i');
+
             if (regexErro.test(textoSemPontuacao)) {
                 return {
                     intencaoDetetada: 'correcao_pedagogica',
-                    bastidoresAviso: `Erro grave detetado e travado: [${erro} -> ${certo}]`,
-                    resposta: `Wait a second, wizard! 🧙‍♂️ I noticed a small mistake. You wrote "${erro}", but the correct form is "${certo}". Please, rewrite your sentence correctly so we can continue!`
+                    bastidoresAviso: `Erro grave detetado e travado: [${erroSeguro} -> ${certo}]`,
+                    resposta: `Wait a second, wizard! 🧙‍♂️ I noticed a small mistake. You wrote "${erroSeguro}", but the correct form is "${certo}". Please, rewrite your sentence correctly so we can continue!`
                 };
             }
         }
@@ -199,7 +214,7 @@ class PttAIEngine {
         // 🧠 CAMADA 2: O CÉREBRO GERATIVO (GROQ + MEMÓRIA)
         try {
             const chaveApi = process.env.GROQ_API_KEY;
-            if (!chaveApi) throw new Error("Chave Groq Ausente");
+            if (!chaveApi) throw new Error('Chave Groq Ausente');
 
             const groq = new Groq({ apiKey: chaveApi.trim() });
 
@@ -216,38 +231,38 @@ class PttAIEngine {
 
             const mensagensFormatadas = [
                 { role: 'system', content: systemPrompt },
-                ...historico,
-                { role: 'user', content: fraseDoAluno }
+                ...(Array.isArray(historico) ? historico : []),
+                { role: 'user', content: fraseSegura }
             ];
 
             const completion = await groq.chat.completions.create({
                 messages: mensagensFormatadas,
                 model: 'openai/gpt-oss-120b',
-                temperature: 0.7 
+                temperature: 0.7
             });
 
-            return { 
-                intencaoDetetada: 'conversacao_fluida_groq', 
-                resposta: completion.choices[0].message.content.trim() 
+            return {
+                intencaoDetetada: 'conversacao_fluida_groq',
+                resposta: completion.choices[0].message.content.trim()
             };
-
         } catch (error) {
-            console.error("🚨 Groq falhou ou limitou. Acionando Cérebro Local de Emergência...");
+            console.error('🚨 Groq falhou ou limitou. Acionando Cérebro Local de Emergência...');
 
             // ⚙️ CAMADA 3: CÉREBRO DE EMERGÊNCIA (BAYESIANO)
             const intencao = this.classifier.classify(textoNormalizado);
-            const temaExtraido = this.extrairTema(fraseDoAluno);
+            const temaExtraido = this.extrairTema(fraseSegura);
 
-            let respostaGerada = "That's an interesting point about " + temaExtraido + ". Tell me more!";
+            let respostaGerada = 'That is an interesting point about ' + temaExtraido + '. Tell me more!';
             if (this.respostas[intencao] && this.respostas[intencao].length > 0) {
                 const arrayDeRespostas = this.respostas[intencao];
                 respostaGerada = arrayDeRespostas[Math.floor(Math.random() * arrayDeRespostas.length)];
             }
+            // ✅ Substitui literalmente [TEMA] em vez de cada letra T/E/M/A
             respostaGerada = respostaGerada.replace(/[TEMA]/g, temaExtraido);
 
-            return { 
-                intencaoDetetada: `emergencia_${intencao}`, 
-                resposta: respostaGerada 
+            return {
+                intencaoDetetada: `emergencia_${intencao}`,
+                resposta: respostaGerada
             };
         }
     }
