@@ -12,25 +12,46 @@ const os = require('os');
 const { enviarParaR2 } = require('../config/cloudflareR2');
 const { filtroTenant } = require('../middlewares/auth');
 
-// 🛡️ FILTRO GLOBAL DE ALUNOS ATIVOS: Ignora alunos Cancelados, Trancados, Excluídos ou Inativos em todo o WorkSpace
+// 🛡️ FILTRO GLOBAL DE ALUNOS ATIVOS (Inclui Assinante WorkSpace; bloqueia Cancelado/Trancado/Excluído/Inativo)
 const ehAlunoAtivo = (aluno) => {
     if (!aluno) return false;
     const st = String(aluno.status || 'Ativo').trim().toLowerCase();
     if (st.includes('cancel') || st.includes('tranc') || st.includes('exclu') || st.includes('inativ') || st.includes('desist')) {
         return false;
     }
-    return st === 'ativo' || st === '';
+    return st === 'ativo' || st === '' || st === 'assinante workspace';
+};
+
+// 🔐 HELPERS DE SEGURANÇA MULTI-TENANT E RBAC DO WORKSPACE
+const obterEscolaWS = (req) => String(req.escolaId || '').trim();
+const escapeRegexWS = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const ehEquipeWS = (req) => {
+    const tipo = String(req.userTipo || req.tipo || req.usuario?.tipo || '').trim().toLowerCase();
+    return Boolean(tipo && tipo !== 'aluno');
+};
+
+const exigirEquipeWS = (req, res, next) => {
+    if (!req.escolaId) return res.status(401).json({ error: 'Sessão inválida.' });
+    if (!ehEquipeWS(req)) {
+        return res.status(403).json({ error: 'Acesso negado. Ação restrita a Professores e Gestores.' });
+    }
+    next();
+};
+
+const parseJsonGroqWS = (txt) => {
+    let s = String(txt || '').trim();
+    if (s.startsWith('```')) s = s.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+    return JSON.parse(s);
 };
 
 // ============================================================================
 // 🧠 INICIALIZAÇÃO DO CÉREBRO DA IA (PTT CURSOS)
 // ============================================================================
-const PttAIEngine = require('./PttAIEngine'); 
-
-// Inicia o Cérebro assim que o servidor arranca
+const PttAIEngine = require('./PttAIEngine');
 PttAIEngine.init();
 
-// 🚀 PROTEÇÃO ANTI-502: Interceta a demora aos 15 MINUTOS (para suportar uploads gigantes de 700MB!)
+// 🚀 PROTEÇÃO ANTI-502: Timeout de 15 minutos para uploads grandes
 router.use((req, res, next) => {
     req.setTimeout(900000, () => {
         console.log('⚠️ Timeout na requisição atingido (15m). Destruindo conexão.');
@@ -45,7 +66,7 @@ router.use((req, res, next) => {
 // ⚡ MOTOR DE TEMPO REAL (Túnel SSE)
 const EventEmitter = require('events');
 const workspaceStream = new EventEmitter();
-workspaceStream.setMaxListeners(0); 
+workspaceStream.setMaxListeners(0);
 global.workspaceStream = workspaceStream;
 
 // ☁️ Configuração Cloudinary
@@ -57,7 +78,7 @@ cloudinary.config({
 
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
-        cb(null, os.tmpdir()); // Salva o ficheiro gigante no disco rígido temporário do servidor
+        cb(null, os.tmpdir());
     },
     filename: function (req, file, cb) {
         const nomeSeguro = file.originalname.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9.\-_]/g, '_');
@@ -68,16 +89,14 @@ const storage = multer.diskStorage({
 const upload = multer({
     storage: storage,
     limits: {
-        fileSize: 800 * 1024 * 1024, // 🚀 Limite expandido para 800 MB físicos!
-        files: 3 // Evita sobrecarga simultânea
+        fileSize: 800 * 1024 * 1024,
+        files: 10 // ✅ Alinhado com upload.array('anexos', 10)
     }
 });
 
 const verificarToken = async (req, res, next) => {
     const token = req.cookies?.token_acesso || req.headers.authorization?.split(' ')[1];
-    if (!token) return res.status(401).json({ error: 'Acesso negado. Faça login.' });
-    
-    // A presença online passa a ser controlada EXCLUSIVAMENTE pelo Heartbeat (/ping) e só quando a aba está aberta.
+    if (!token || !req.escolaId) return res.status(401).json({ error: 'Acesso negado. Faça login.' });
     next();
 };
 
@@ -182,8 +201,8 @@ router.post('/upload', verificarToken, (req, res) => {
                             if (ehDocumento) {
                                 try {
                                     console.log(`🚀 Enviando DOCUMENTO para Cloudflare R2: ${nomeSeguro}`);
-                                    const fileStream = fs.createReadStream(file.path);
-                                    const urlR2 = await enviarParaR2(fileStream, nomeOriginal, file.mimetype);
+                                    const fileBuffer = await fs.promises.readFile(file.path);
+                                    const urlR2 = await enviarParaR2(fileBuffer, nomeOriginal, file.mimetype);
                                     resolve({ url: urlR2, nome: file.originalname, tipo: file.mimetype });
                                 } finally {
                                     if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
@@ -234,26 +253,28 @@ router.post('/upload', verificarToken, (req, res) => {
 router.get('/chat/info/:turmaId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        const turma = await database.collection('turmas').findOne({ id: req.params.turmaId });
+        const turma = await database.collection('turmas').findOne({ id: req.params.turmaId, ...filtroTenant(req) });
         if (!turma) return res.status(404).json({ error: 'Grupo não encontrado.' });
         res.status(200).json({ nome: turma.nome, foto: turma.foto });
     } catch (error) { res.status(500).json({ error: 'Erro ao buscar informações do grupo.' }); }
 });
 
-router.put('/chat/info/:turmaId', verificarToken, async (req, res) => {
+router.put('/chat/info/:turmaId', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
-        const { nome, foto } = req.body;
+        const { nome, foto } = req.body || {};
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        
-        await database.collection('turmas').updateOne(
-            { id: req.params.turmaId },
-            { $set: { nome: nome, foto: foto } }
+
+        const resultado = await database.collection('turmas').updateOne(
+            { id: req.params.turmaId, ...filtroTenant(req) },
+            { $set: { nome, foto } }
         );
+        if (resultado.matchedCount === 0) return res.status(404).json({ error: 'Grupo não encontrado.' });
 
         workspaceStream.emit('evento_realtime', {
             type: 'SALA_UPDATE',
             turmaId: req.params.turmaId,
-            escolaId: 'DEFAULT'
+            escolaId
         });
 
         res.status(200).json({ success: true });
@@ -261,9 +282,9 @@ router.put('/chat/info/:turmaId', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 🩺 ROTA DE DIAGNÓSTICO: TESTAR CONEXÃO COM CLOUDINARY
+// 🩺 ROTA DE DIAGNÓSTICO: TESTAR CONEXÃO COM CLOUDINARY (RESTRITO À EQUIPE)
 // ============================================================================
-router.get('/testar-cloudinary', async (req, res) => {
+router.get('/testar-cloudinary', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const resultado = await cloudinary.api.ping();
         res.status(200).json({
@@ -282,80 +303,100 @@ router.get('/testar-cloudinary', async (req, res) => {
 });
 
 // ============================================================================
-// 💬 CHAT DO FÓRUM (COM TEMPO REAL E INDICADOR DE DIGITAÇÃO)
+// 💬 CHAT DO FÓRUM (ISOLADO POR ESCOLA + TEMPO REAL)
 // ============================================================================
 router.get('/chat/:turmaId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        const mensagens = await database.collection('workspace_chats').find({ turmaId: req.params.turmaId }).sort({ data: 1 }).toArray();
+        const escolaId = obterEscolaWS(req);
+        const turmaId = String(req.params.turmaId || '').trim();
+        const isGlobalChat = ['global', 'geral'].includes(turmaId.toLowerCase());
+
+        if (!isGlobalChat) {
+            const turmaValida = await database.collection('turmas').findOne({
+                ...filtroTenant(req),
+                $or: [{ id: turmaId }, { nome: turmaId }]
+            });
+            if (!turmaValida) return res.status(200).json([]);
+        }
+
+        const filtroChat = isGlobalChat
+            ? { turmaId, escolaId }
+            : { turmaId, $or: [{ escolaId }, { escolaId: { $exists: false } }] };
+
+        const mensagens = await database.collection('workspace_chats').find(filtroChat).sort({ data: 1 }).toArray();
         res.status(200).json(mensagens);
     } catch (error) { res.status(500).json({ error: 'Erro ao carregar o chat.' }); }
 });
 
 router.post('/chat/:turmaId', verificarToken, async (req, res) => {
     try {
-        const { texto, autorNome, anexoUrl, anexoTipo, anexoNome, escolaId, turmaNome } = req.body;
+        const { texto, autorNome, anexoUrl, anexoTipo, anexoNome, turmaNome } = req.body || {};
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        const turmaId = req.params.turmaId;
-        
-        const novaMensagem = { 
-            id: crypto.randomUUID(), 
-            turmaId: turmaId, 
-            autorNome: autorNome || 'Desconhecido', 
-            texto: texto || '', 
+        const turmaId = String(req.params.turmaId || '').trim();
+        const isGlobal = ['global', 'geral'].includes(turmaId.toLowerCase());
+
+        if (!isGlobal) {
+            const turmaValida = await database.collection('turmas').findOne({
+                ...filtroTenant(req),
+                $or: [{ id: turmaId }, { nome: turmaId }]
+            });
+            if (!turmaValida) return res.status(403).json({ error: 'Turma não pertence à sua instituição.' });
+        }
+
+        const novaMensagem = {
+            id: crypto.randomUUID(),
+            escolaId,
+            turmaId,
+            autorId: String(req.userId || ''),
+            autorNome: autorNome || req.usuarioNome || 'Desconhecido',
+            texto: texto || '',
             anexoUrl: anexoUrl || null,
             anexoTipo: anexoTipo || null,
             anexoNome: anexoNome || null,
-            data: new Date().toISOString() 
+            data: new Date().toISOString()
         };
-        
+
         await database.collection('workspace_chats').insertOne(novaMensagem);
-        
-        // Dispara o Evento ao Vivo para quem está Online
-        workspaceStream.emit('evento_realtime', { 
-            type: 'NOVA_MENSAGEM', 
-            turmaId: turmaId,
-            turmaNome: turmaNome || 'Fórum da Turma', 
+
+        workspaceStream.emit('evento_realtime', {
+            type: 'NOVA_MENSAGEM',
+            turmaId,
+            turmaNome: turmaNome || 'Fórum da Turma',
             mensagem: novaMensagem,
-            escolaId: escolaId || 'DEFAULT'
+            escolaId
         });
 
-        // ====================================================================
-        // 🚀 VARREDURA COMPLETA: Geração de Notificações Offline
-        // ====================================================================
         try {
             const nomeTurmaOficial = turmaNome || 'Fórum da Turma';
-            const idTurmaLower = String(turmaId).toLowerCase().trim();
+            const idTurmaLower = turmaId.toLowerCase();
             const nomeTurmaLower = String(nomeTurmaOficial).toLowerCase().trim();
-            const isGlobal = idTurmaLower === 'global' || idTurmaLower === 'geral';
 
-           // Puxa Utilizadores e Alunos ATIVOS para cruzar os dados
-            const usuarios = await database.collection('usuarios').find({}).toArray();
-            const alunosBrutos = await database.collection('alunos').find({}).toArray();
+            const [usuarios, alunosBrutos] = await Promise.all([
+                database.collection('usuarios').find({ escolaId }).toArray(),
+                database.collection('alunos').find({ escolaId }).toArray()
+            ]);
             const alunos = alunosBrutos.filter(ehAlunoAtivo);
             const idsAlunosInativos = new Set(alunosBrutos.filter(a => !ehAlunoAtivo(a)).map(a => String(a.id)));
-            
+
             const destinatarios = new Set();
             const remetenteLimpo = String(novaMensagem.autorNome).trim();
 
             usuarios.forEach(user => {
                 const nomeDeLogin = (user.nome || user.login || '').trim();
                 if (!nomeDeLogin || nomeDeLogin === remetenteLimpo) return;
-                if (user.alunoRefId && idsAlunosInativos.has(String(user.alunoRefId))) return;                
+                if (user.alunoRefId && idsAlunosInativos.has(String(user.alunoRefId))) return;
 
                 if (user.tipo === 'Professor' || user.tipo === 'Gestor') {
                     destinatarios.add(nomeDeLogin);
                 } else if (user.tipo === 'Aluno') {
-                    let turmasDoAluno = [];
-                    
-                    // 1. Busca turmas diretamente no documento do Utilizador
+                    const turmasDoAluno = [];
                     if (user.turma) turmasDoAluno.push(user.turma);
                     if (user.turmas) {
                         if (Array.isArray(user.turmas)) turmasDoAluno.push(...user.turmas);
                         else turmasDoAluno.push(user.turmas);
                     }
-                    
-                    // 2. Busca turmas no documento oficial do Aluno (alunoRefId)
                     if (user.alunoRefId) {
                         const perfilAluno = alunos.find(a => String(a.id) === String(user.alunoRefId));
                         if (perfilAluno) {
@@ -368,16 +409,13 @@ router.post('/chat/:turmaId', verificarToken, async (req, res) => {
                         }
                     }
 
-                    // Verifica se o aluno pertence à turma do bate-papo
                     const pertence = isGlobal || turmasDoAluno.some(t => {
                         if (!t) return false;
                         const tLower = String(t).toLowerCase().trim();
                         return tLower === idTurmaLower || tLower === nomeTurmaLower;
                     });
 
-                    if (pertence) {
-                        destinatarios.add(nomeDeLogin);
-                    }
+                    if (pertence) destinatarios.add(nomeDeLogin);
                 }
             });
 
@@ -385,8 +423,8 @@ router.post('/chat/:turmaId', verificarToken, async (req, res) => {
             textoResumo = textoResumo.length > 35 ? textoResumo.substring(0, 35) + '...' : textoResumo;
 
             const notificacoesArray = Array.from(destinatarios).map(dest => ({
-                id: 'notif_chat_' + Date.now() + '_' + Math.random().toString(36).substring(7),
-                escolaId: escolaId || 'DEFAULT',
+                id: 'notif_chat_' + crypto.randomUUID(),
+                escolaId,
                 destinatarioNome: dest,
                 remetenteNome: novaMensagem.autorNome,
                 mensagem: `enviou uma mensagem lá no chat: "${textoResumo}"`,
@@ -403,18 +441,21 @@ router.post('/chat/:turmaId', verificarToken, async (req, res) => {
         } catch (erroNotificacao) {
             console.error("Falha ao gerar notificação de chat:", erroNotificacao);
         }
-        // ====================================================================
 
         res.status(201).json({ success: true, mensagem: novaMensagem });
-    } catch (error) { 
-        res.status(500).json({ error: 'Erro ao enviar mensagem.' }); 
+    } catch (error) {
+        res.status(500).json({ error: 'Erro ao enviar mensagem.' });
     }
 });
 
 router.post('/chat/:turmaId/digitando', verificarToken, (req, res) => {
-    const { autorNome, isTyping } = req.body;
+    const { autorNome, isTyping } = req.body || {};
     workspaceStream.emit('evento_realtime', {
-        type: 'DIGITANDO', turmaId: req.params.turmaId, autorNome: autorNome, isTyping: isTyping, escolaId: 'DEFAULT'
+        type: 'DIGITANDO',
+        turmaId: req.params.turmaId,
+        autorNome: autorNome || req.usuarioNome || 'Membro',
+        isTyping: Boolean(isTyping),
+        escolaId: obterEscolaWS(req)
     });
     res.status(200).json({ success: true });
 });
@@ -424,19 +465,30 @@ router.post('/chat/:turmaId/digitando', verificarToken, (req, res) => {
 // ============================================================================
 router.post('/posts', verificarToken, async (req, res) => {
     try {
-        const { texto, autorNome, autorTipo, escolaId, anexos, destino, destinoNome, categoria } = req.body;
+        const { texto, autorNome, anexos, destino, destinoNome, categoria } = req.body || {};
         if (!texto && (!anexos || anexos.length === 0)) return res.status(400).json({ error: 'Vazio.' });
 
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
         const novoPost = {
-            id: crypto.randomUUID(), escolaId: escolaId || 'DEFAULT', autorNome: autorNome || 'Desconhecido',
-            autorTipo: autorTipo || 'Professor', destino: destino || 'global', destinoNome: destinoNome || 'Público Geral',
-            categoria: categoria || 'normal', // 🚀 NOVO: Guarda a categoria do post (Música ou Normal)
-            texto: texto, anexos: anexos || [], dataCriacao: new Date().toISOString(), comentarios: [], likes: [], dislikes: []
+            id: crypto.randomUUID(),
+            escolaId,
+            autorId: String(req.userId || ''),
+            autorNome: autorNome || req.usuarioNome || 'Desconhecido',
+            autorTipo: req.userTipo || 'Aluno',
+            destino: destino || 'global',
+            destinoNome: destinoNome || 'Público Geral',
+            categoria: categoria || 'normal',
+            texto: texto || '',
+            anexos: Array.isArray(anexos) ? anexos : [],
+            dataCriacao: new Date().toISOString(),
+            comentarios: [],
+            likes: [],
+            dislikes: []
         };
 
         await database.collection('workspace_posts').insertOne(novoPost);
-        workspaceStream.emit('evento_realtime', { type: 'NOVO_POST', escolaId: novoPost.escolaId });
+        workspaceStream.emit('evento_realtime', { type: 'NOVO_POST', escolaId });
 
         res.status(201).json({ success: true, post: novoPost });
     } catch (error) { res.status(500).json({ error: 'Erro ao publicar.' }); }
@@ -444,17 +496,34 @@ router.post('/posts', verificarToken, async (req, res) => {
 
 router.get('/posts', verificarToken, async (req, res) => {
     try {
-        const alunoRefId = req.query.alunoRefId;
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        let filtro = {}; 
+        let filtro = { escolaId };
 
-        if (alunoRefId && alunoRefId !== 'undefined') {
-            const aluno = await database.collection('alunos').findOne({ id: alunoRefId });
-            if (aluno) {
-                let minhasTurmas = Array.isArray(aluno.turmas) ? aluno.turmas : [aluno.turmas || aluno.turma];
-                filtro = { $or: [{ destino: 'global' }, { destino: { $in: minhasTurmas } }, { destinoNome: { $in: minhasTurmas } }] };
+        if (!ehEquipeWS(req) || (req.query.alunoRefId && req.query.alunoRefId !== 'undefined')) {
+            let alunoRefId = req.query.alunoRefId;
+            if (!ehEquipeWS(req)) {
+                const conta = await database.collection('usuarios').findOne({ id: String(req.userId), escolaId }, { projection: { alunoRefId: 1 } });
+                alunoRefId = conta?.alunoRefId || req.userId;
+            }
+            if (alunoRefId && alunoRefId !== 'undefined') {
+                const aluno = await database.collection('alunos').findOne({ id: String(alunoRefId), escolaId });
+                if (aluno) {
+                    const minhasTurmas = Array.isArray(aluno.turmas)
+                        ? aluno.turmas.filter(Boolean)
+                        : [aluno.turmas || aluno.turma].filter(Boolean);
+                    filtro = {
+                        escolaId,
+                        $or: [
+                            { destino: 'global' },
+                            { destino: { $in: minhasTurmas } },
+                            { destinoNome: { $in: minhasTurmas } }
+                        ]
+                    };
+                }
             }
         }
+
         const posts = await database.collection('workspace_posts').find(filtro).sort({ fixado: -1, dataCriacao: -1 }).limit(50).toArray();
         res.status(200).json(posts);
     } catch (error) { res.status(500).json({ error: 'Erro ao carregar.' }); }
@@ -463,7 +532,7 @@ router.get('/posts', verificarToken, async (req, res) => {
 router.get('/posts/:id', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        const post = await database.collection('workspace_posts').findOne({ id: req.params.id });
+        const post = await database.collection('workspace_posts').findOne({ id: req.params.id, escolaId: obterEscolaWS(req) });
         if (!post) return res.status(404).json({ error: 'Não encontrado.' });
         res.status(200).json(post);
     } catch (error) { res.status(500).json({ error: 'Erro ao sincronizar.' }); }
@@ -472,35 +541,49 @@ router.get('/posts/:id', verificarToken, async (req, res) => {
 router.post('/posts/:id/comentarios', verificarToken, async (req, res) => {
     try {
         const postId = req.params.id;
-        const { texto, autorNome } = req.body;
+        const escolaId = obterEscolaWS(req);
+        const { texto, autorNome } = req.body || {};
         const database = await connectDB();
-        const novoComentario = { id: crypto.randomUUID(), autorNome: autorNome, texto: texto, dataCriacao: new Date().toISOString() };
 
-        const postOriginal = await database.collection('workspace_posts').findOne({ id: postId });
-        const result = await database.collection('workspace_posts').updateOne({ id: postId }, { $push: { comentarios: novoComentario } });
+        const novoComentario = {
+            id: crypto.randomUUID(),
+            autorId: String(req.userId || ''),
+            autorNome: autorNome || req.usuarioNome || 'Membro',
+            texto: texto || '',
+            dataCriacao: new Date().toISOString()
+        };
 
-        if (result.modifiedCount === 0) return res.status(404).json({ error: 'Não encontrado.' });
+        const postOriginal = await database.collection('workspace_posts').findOne({ id: postId, escolaId });
+        if (!postOriginal) return res.status(404).json({ error: 'Não encontrado.' });
 
-        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: postId, escolaId: postOriginal.escolaId });
+        await database.collection('workspace_posts').updateOne({ id: postId, escolaId }, { $push: { comentarios: novoComentario } });
+        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId, escolaId });
 
-        if (postOriginal) {
-            const usuariosNotificar = new Set();
-            if (postOriginal.autorNome !== autorNome) usuariosNotificar.add(postOriginal.autorNome);
-            if (postOriginal.comentarios) postOriginal.comentarios.forEach(c => { if (c.autorNome !== autorNome) usuariosNotificar.add(c.autorNome); });
-            
-            const notificacoesArray = Array.from(usuariosNotificar).map(destinatario => ({
-                id: crypto.randomUUID(), escolaId: postOriginal.escolaId, destinatarioNome: destinatario, remetenteNome: autorNome,
-                mensagem: `comentou: "${texto.substring(0, 30)}..."`, 
-                origem: 'comentario_novo', 
-                origemId: `${postId}|${novoComentario.id}`, 
-                lida: false, data: new Date().toISOString()
-            }));
-
-            if (notificacoesArray.length > 0) {
-                await database.collection('workspace_notificacoes').insertMany(notificacoesArray);
-                workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: Array.from(usuariosNotificar), escolaId: postOriginal.escolaId });
-            }
+        const usuariosNotificar = new Set();
+        if (postOriginal.autorNome !== novoComentario.autorNome) usuariosNotificar.add(postOriginal.autorNome);
+        if (postOriginal.comentarios) {
+            postOriginal.comentarios.forEach(c => {
+                if (c.autorNome !== novoComentario.autorNome) usuariosNotificar.add(c.autorNome);
+            });
         }
+
+        const notificacoesArray = Array.from(usuariosNotificar).map(destinatario => ({
+            id: crypto.randomUUID(),
+            escolaId,
+            destinatarioNome: destinatario,
+            remetenteNome: novoComentario.autorNome,
+            mensagem: `comentou: "${String(texto || '').substring(0, 30)}..."`,
+            origem: 'comentario_novo',
+            origemId: `${postId}|${novoComentario.id}`,
+            lida: false,
+            data: new Date().toISOString()
+        }));
+
+        if (notificacoesArray.length > 0) {
+            await database.collection('workspace_notificacoes').insertMany(notificacoesArray);
+            workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: Array.from(usuariosNotificar), escolaId });
+        }
+
         res.status(201).json({ success: true, comentario: novoComentario });
     } catch (error) { res.status(500).json({ error: 'Erro ao comentar.' }); }
 });
@@ -508,35 +591,41 @@ router.post('/posts/:id/comentarios', verificarToken, async (req, res) => {
 router.put('/posts/:id/reagir', verificarToken, async (req, res) => {
     try {
         const postId = req.params.id;
-        const { userId, tipo, autorNome } = req.body; 
+        const escolaId = obterEscolaWS(req);
+        const { tipo, autorNome } = req.body || {};
+        const userId = String(req.userId || req.body?.userId || '').trim();
         if (!userId) return res.status(400).json({ error: 'Obrigatório.' });
 
         const database = await connectDB();
-        const post = await database.collection('workspace_posts').findOne({ id: postId });
+        const post = await database.collection('workspace_posts').findOne({ id: postId, escolaId });
         if (!post) return res.status(404).json({ error: 'Não encontrada.' });
 
         let likes = Array.isArray(post.likes) ? post.likes : [];
         let dislikes = Array.isArray(post.dislikes) ? post.dislikes : [];
 
-        likes = likes.filter(id => id !== userId);
-        dislikes = dislikes.filter(id => id !== userId);
+        likes = likes.filter(id => String(id) !== userId);
+        dislikes = dislikes.filter(id => String(id) !== userId);
 
         if (tipo === 'like') likes.push(userId);
         if (tipo === 'dislike') dislikes.push(userId);
 
-        await database.collection('workspace_posts').updateOne({ id: postId }, { $set: { likes: likes, dislikes: dislikes } });
-        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: postId, escolaId: post.escolaId });
+        await database.collection('workspace_posts').updateOne({ id: postId, escolaId }, { $set: { likes, dislikes } });
+        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId, escolaId });
 
-        if (autorNome && post.autorNome !== autorNome && tipo !== 'remove') { 
+        if (autorNome && post.autorNome !== autorNome && tipo !== 'remove') {
             const acaoRealizada = tipo === 'like' ? 'curtiu' : 'não curtiu';
             await database.collection('workspace_notificacoes').insertOne({
-                id: crypto.randomUUID(), escolaId: post.escolaId, destinatarioNome: post.autorNome, remetenteNome: autorNome,
-                mensagem: `${acaoRealizada} a sua publicação.`, 
-                origem: 'post', 
-                origemId: postId, 
-                lida: false, data: new Date().toISOString()
+                id: crypto.randomUUID(),
+                escolaId,
+                destinatarioNome: post.autorNome,
+                remetenteNome: autorNome,
+                mensagem: `${acaoRealizada} a sua publicação.`,
+                origem: 'post',
+                origemId: postId,
+                lida: false,
+                data: new Date().toISOString()
             });
-            workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: [post.autorNome], escolaId: post.escolaId });
+            workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: [post.autorNome], escolaId });
         }
         res.status(200).json({ success: true, likes, dislikes });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
@@ -545,11 +634,13 @@ router.put('/posts/:id/reagir', verificarToken, async (req, res) => {
 router.put('/posts/:postId/comentarios/:comentarioId/reagir', verificarToken, async (req, res) => {
     try {
         const { postId, comentarioId } = req.params;
-        const { userId, tipo, autorNome } = req.body; 
+        const escolaId = obterEscolaWS(req);
+        const { tipo, autorNome } = req.body || {};
+        const userId = String(req.userId || req.body?.userId || '').trim();
         if (!userId) return res.status(400).json({ error: 'Obrigatório.' });
 
         const database = await connectDB();
-        const post = await database.collection('workspace_posts').findOne({ id: postId });
+        const post = await database.collection('workspace_posts').findOne({ id: postId, escolaId });
         if (!post || !post.comentarios) return res.status(404).json({ error: 'Post não encontrado.' });
 
         const commentIndex = post.comentarios.findIndex(c => c.id === comentarioId);
@@ -559,29 +650,33 @@ router.put('/posts/:postId/comentarios/:comentarioId/reagir', verificarToken, as
         let likes = Array.isArray(comentario.likes) ? comentario.likes : [];
         let dislikes = Array.isArray(comentario.dislikes) ? comentario.dislikes : [];
 
-        likes = likes.filter(id => id !== userId);
-        dislikes = dislikes.filter(id => id !== userId);
+        likes = likes.filter(id => String(id) !== userId);
+        dislikes = dislikes.filter(id => String(id) !== userId);
 
         if (tipo === 'like') likes.push(userId);
         if (tipo === 'dislike') dislikes.push(userId);
 
         await database.collection('workspace_posts').updateOne(
-            { id: postId, "comentarios.id": comentarioId },
+            { id: postId, escolaId, "comentarios.id": comentarioId },
             { $set: { "comentarios.$.likes": likes, "comentarios.$.dislikes": dislikes } }
         );
-        
-        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: postId, escolaId: post.escolaId });
 
-        if (autorNome && comentario.autorNome !== autorNome && tipo !== 'remove') { 
+        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId, escolaId });
+
+        if (autorNome && comentario.autorNome !== autorNome && tipo !== 'remove') {
             const acaoRealizada = tipo === 'like' ? 'curtiu' : 'não curtiu';
             await database.collection('workspace_notificacoes').insertOne({
-                id: crypto.randomUUID(), escolaId: post.escolaId, destinatarioNome: comentario.autorNome, remetenteNome: autorNome,
-                mensagem: `${acaoRealizada} o seu comentário.`, 
-                origem: 'comentario_reacao', 
+                id: crypto.randomUUID(),
+                escolaId,
+                destinatarioNome: comentario.autorNome,
+                remetenteNome: autorNome,
+                mensagem: `${acaoRealizada} o seu comentário.`,
+                origem: 'comentario_reacao',
                 origemId: `${postId}|${comentarioId}`,
-                lida: false, data: new Date().toISOString()
+                lida: false,
+                data: new Date().toISOString()
             });
-            workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: [comentario.autorNome], escolaId: post.escolaId });
+            workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: [comentario.autorNome], escolaId });
         }
         res.status(200).json({ success: true, likes, dislikes });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
@@ -590,8 +685,18 @@ router.put('/posts/:postId/comentarios/:comentarioId/reagir', verificarToken, as
 router.delete('/posts/:id', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_posts').deleteOne({ id: req.params.id });
-        workspaceStream.emit('evento_realtime', { type: 'POST_APAGADO', postId: req.params.id, escolaId: 'DEFAULT' });
+        const escolaId = obterEscolaWS(req);
+        const post = await database.collection('workspace_posts').findOne({ id: req.params.id, escolaId });
+        if (!post) return res.status(404).json({ error: 'Publicação não encontrada.' });
+
+        const ehAutor = (post.autorId && String(post.autorId) === String(req.userId)) ||
+            (req.usuarioNome && String(post.autorNome || '').trim().toLowerCase() === String(req.usuarioNome).trim().toLowerCase());
+        if (!ehEquipeWS(req) && !ehAutor) {
+            return res.status(403).json({ error: 'Sem permissão para excluir esta publicação.' });
+        }
+
+        await database.collection('workspace_posts').deleteOne({ id: req.params.id, escolaId });
+        workspaceStream.emit('evento_realtime', { type: 'POST_APAGADO', postId: req.params.id, escolaId });
         res.status(200).json({ success: true });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
@@ -599,29 +704,35 @@ router.delete('/posts/:id', verificarToken, async (req, res) => {
 router.put('/posts/:id', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
+        const post = await database.collection('workspace_posts').findOne({ id: req.params.id, escolaId });
+        if (!post) return res.status(404).json({ error: 'Publicação não encontrada.' });
+
+        const ehAutor = (post.autorId && String(post.autorId) === String(req.userId)) ||
+            (req.usuarioNome && String(post.autorNome || '').trim().toLowerCase() === String(req.usuarioNome).trim().toLowerCase());
+        if (!ehEquipeWS(req) && !ehAutor) {
+            return res.status(403).json({ error: 'Sem permissão para editar esta publicação.' });
+        }
+
         await database.collection('workspace_posts').updateOne(
-            { id: req.params.id }, 
-            { $set: { 
-                texto: req.body.texto,
-                categoria: req.body.categoria || 'normal'
-            } }
+            { id: req.params.id, escolaId },
+            { $set: { texto: req.body.texto, categoria: req.body.categoria || post.categoria || 'normal' } }
         );
         res.status(200).json({ success: true });
-    } catch (error) { 
-        res.status(500).json({ error: 'Erro.' }); 
-    }
+    } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
 
-// 📌 FIXAR OU DESAFIXAR PUBLICAÇÃO NO TOPO DO FEED
-router.put('/posts/:id/fixar', verificarToken, async (req, res) => {
+// 📌 FIXAR OU DESAFIXAR PUBLICAÇÃO (RESTRITO À EQUIPE)
+router.put('/posts/:id/fixar', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const novoEstadoFixado = Boolean(req.body.fixado);
-        const post = await database.collection('workspace_posts').findOne({ id: req.params.id });
+        const post = await database.collection('workspace_posts').findOne({ id: req.params.id, escolaId });
         if (!post) return res.status(404).json({ error: 'Publicação não encontrada.' });
 
         await database.collection('workspace_posts').updateOne(
-            { id: req.params.id },
+            { id: req.params.id, escolaId },
             { $set: { fixado: novoEstadoFixado } }
         );
 
@@ -629,38 +740,30 @@ router.put('/posts/:id/fixar', verificarToken, async (req, res) => {
             type: 'POST_FIXADO',
             postId: req.params.id,
             fixado: novoEstadoFixado,
-            escolaId: post.escolaId || 'DEFAULT'
+            escolaId
         });
 
         res.status(200).json({ success: true, fixado: novoEstadoFixado });
-    } catch (error) {
-        res.status(500).json({ error: 'Erro ao fixar publicação.' });
-    }
+    } catch (error) { res.status(500).json({ error: 'Erro ao fixar publicação.' }); }
 });
 
-// 👥 BUSCAR NOMES E FOTOS DE QUEM CURTIU / REAGIU A UMA PUBLICAÇÃO
+// 👥 NOMES E FOTOS DE QUEM REAGIU (ISOLADO POR ESCOLA)
 router.post('/posts/reacoes-detalhes', verificarToken, async (req, res) => {
     try {
-        const { likesIds = [], dislikesIds = [] } = req.body;
+        const { likesIds = [], dislikesIds = [] } = req.body || {};
         const todosIds = Array.from(new Set([...likesIds, ...dislikesIds].map(id => String(id))));
-
-        if (todosIds.length === 0) {
-            return res.status(200).json({ success: true, likes: [], dislikes: [] });
-        }
+        if (todosIds.length === 0) return res.status(200).json({ success: true, likes: [], dislikes: [] });
 
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const usuarios = await database.collection('usuarios').find({
+            escolaId,
             $or: [{ id: { $in: todosIds } }, { alunoRefId: { $in: todosIds } }]
         }).toArray();
 
         const mapaUsuarios = {};
         usuarios.forEach(u => {
-            const info = {
-                id: u.id,
-                nome: u.nome || u.login || 'Membro',
-                tipo: u.tipo || 'Aluno',
-                avatar: u.avatar || null
-            };
+            const info = { id: u.id, nome: u.nome || u.login || 'Membro', tipo: u.tipo || 'Aluno', avatar: u.avatar || null };
             if (u.id) mapaUsuarios[String(u.id)] = info;
             if (u.alunoRefId) mapaUsuarios[String(u.alunoRefId)] = info;
         });
@@ -669,16 +772,23 @@ router.post('/posts/reacoes-detalhes', verificarToken, async (req, res) => {
         const dislikesDetalhados = dislikesIds.map(id => mapaUsuarios[String(id)] || { id, nome: 'Membro da Escola', tipo: 'Aluno', avatar: null });
 
         res.status(200).json({ success: true, likes: likesDetalhados, dislikes: dislikesDetalhados });
-    } catch (error) {
-        res.status(500).json({ error: 'Erro ao carregar detalhes das reações.' });
-    }
+    } catch (error) { res.status(500).json({ error: 'Erro ao carregar detalhes das reações.' }); }
 });
 
 router.delete('/posts/:postId/comentarios/:comentarioId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_posts').updateOne({ id: req.params.postId }, { $pull: { comentarios: { id: req.params.comentarioId } } });
-        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: req.params.postId, escolaId: 'DEFAULT' });
+        const escolaId = obterEscolaWS(req);
+        const post = await database.collection('workspace_posts').findOne({ id: req.params.postId, escolaId });
+        if (!post) return res.status(404).json({ error: 'Post não encontrado.' });
+
+        const com = (post.comentarios || []).find(c => c.id === req.params.comentarioId);
+        const ehAutor = com && ((com.autorId && String(com.autorId) === String(req.userId)) ||
+            (req.usuarioNome && String(com.autorNome || '').trim().toLowerCase() === String(req.usuarioNome).trim().toLowerCase()));
+        if (!ehEquipeWS(req) && !ehAutor) return res.status(403).json({ error: 'Sem permissão.' });
+
+        await database.collection('workspace_posts').updateOne({ id: req.params.postId, escolaId }, { $pull: { comentarios: { id: req.params.comentarioId } } });
+        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: req.params.postId, escolaId });
         res.status(200).json({ success: true });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
@@ -686,22 +796,36 @@ router.delete('/posts/:postId/comentarios/:comentarioId', verificarToken, async 
 router.put('/posts/:postId/comentarios/:comentarioId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_posts').updateOne({ id: req.params.postId, "comentarios.id": req.params.comentarioId }, { $set: { "comentarios.$.texto": req.body.texto } });
-        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: req.params.postId, escolaId: 'DEFAULT' });
+        const escolaId = obterEscolaWS(req);
+        const post = await database.collection('workspace_posts').findOne({ id: req.params.postId, escolaId });
+        if (!post) return res.status(404).json({ error: 'Post não encontrado.' });
+
+        const com = (post.comentarios || []).find(c => c.id === req.params.comentarioId);
+        const ehAutor = com && ((com.autorId && String(com.autorId) === String(req.userId)) ||
+            (req.usuarioNome && String(com.autorNome || '').trim().toLowerCase() === String(req.usuarioNome).trim().toLowerCase()));
+        if (!ehEquipeWS(req) && !ehAutor) return res.status(403).json({ error: 'Sem permissão.' });
+
+        await database.collection('workspace_posts').updateOne(
+            { id: req.params.postId, escolaId, "comentarios.id": req.params.comentarioId },
+            { $set: { "comentarios.$.texto": req.body.texto } }
+        );
+        workspaceStream.emit('evento_realtime', { type: 'POST_UPDATE', postId: req.params.postId, escolaId });
         res.status(200).json({ success: true });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
 
 // ============================================================================
-// 🔄 MOTOR DE AUTO-CURA RETROATIVA (CURA NOMES E FOTOS ALTERADOS NO PASSADO)
+// 🔄 MOTOR DE AUTO-CURA RETROATIVA (ISOLADO POR ESCOLA)
 // ============================================================================
-let _autoCuraExecutada = false;
-async function executarAutoCuraRetroativa(database) {
-    if (_autoCuraExecutada) return;
-    _autoCuraExecutada = true;
+const _autoCuraPorEscola = new Set();
+async function executarAutoCuraRetroativa(database, escolaId) {
+    if (!escolaId || _autoCuraPorEscola.has(escolaId)) return;
+    _autoCuraPorEscola.add(escolaId);
     try {
-        const usuarios = await database.collection('usuarios').find({}).toArray();
-        const alunos = await database.collection('alunos').find({}).toArray();
+        const [usuarios, alunos] = await Promise.all([
+            database.collection('usuarios').find({ escolaId }).toArray(),
+            database.collection('alunos').find({ escolaId }).toArray()
+        ]);
 
         for (const u of usuarios) {
             const fichaAluno = alunos.find(a =>
@@ -713,82 +837,49 @@ async function executarAutoCuraRetroativa(database) {
             const nomeEscolhido = String(u.nome || u.login || '').trim();
             const fotoAtual = u.avatar || (fichaAluno && fichaAluno.avatar) || null;
 
-            // 1. Garante que a foto está sincronizada em ambas as coleções
             if (fotoAtual) {
-                if (!u.avatar) {
-                    await database.collection('usuarios').updateOne({ id: u.id }, { $set: { avatar: fotoAtual } });
-                }
-                if (fichaAluno && !fichaAluno.avatar) {
-                    await database.collection('alunos').updateOne({ id: fichaAluno.id }, { $set: { avatar: fotoAtual } });
-                }
+                if (!u.avatar) await database.collection('usuarios').updateOne({ id: u.id, escolaId }, { $set: { avatar: fotoAtual } });
+                if (fichaAluno && !fichaAluno.avatar) await database.collection('alunos').updateOne({ id: fichaAluno.id, escolaId }, { $set: { avatar: fotoAtual } });
             }
 
-            // 2. Atualiza registos antigos (incluindo nomes completos da matrícula ou formatos "Nome Completo (@Apelido)")
             if (nomeEscolhido) {
                 const variacoesAntigas = [
                     fichaAluno ? fichaAluno.nome : null,
                     u.login,
                     fichaAluno && fichaAluno.nome ? `${fichaAluno.nome.trim()} (@${nomeEscolhido})` : null
-                ]
-                    .map(n => String(n || '').trim())
-                    .filter(n => n && n.toLowerCase() !== nomeEscolhido.toLowerCase());
+                ].map(n => String(n || '').trim()).filter(n => n && n.toLowerCase() !== nomeEscolhido.toLowerCase());
 
-                const regexesAntigos = variacoesAntigas.map(n => {
-                    const escapado = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    return new RegExp(`^\\s*${escapado}(?:\\s*\\(@.*\\))?\\s*$`, 'i');
-                });
-
-                // Adiciona também regex para "Nome Escolhido (@...)" caso exista
-                const nomeEscapado = nomeEscolhido.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const regexesAntigos = variacoesAntigas.map(n => new RegExp(`^\\s*${escapeRegexWS(n)}(?:\\s*\\(@.*\\))?\\s*$`, 'i'));
+                const nomeEscapado = escapeRegexWS(nomeEscolhido);
                 regexesAntigos.push(new RegExp(`^\\s*${nomeEscapado}\\s*\\(@.*\\)\\s*$`, 'i'));
 
                 if (regexesAntigos.length > 0) {
                     const setNotiRemetente = { remetenteNome: nomeEscolhido };
                     if (fotoAtual) setNotiRemetente.remetenteAvatar = fotoAtual;
 
-                    await database.collection('workspace_notificacoes').updateMany(
-                        { remetenteNome: { $in: regexesAntigos } },
-                        { $set: setNotiRemetente }
-                    );
-                    await database.collection('workspace_notificacoes').updateMany(
-                        { destinatarioNome: { $in: regexesAntigos } },
-                        { $set: { destinatarioNome: nomeEscolhido } }
-                    );
-                    await database.collection('workspace_posts').updateMany(
-                        { autorNome: { $in: regexesAntigos } },
-                        { $set: { autorNome: nomeEscolhido } }
-                    );
-                    await database.collection('workspace_chats').updateMany(
-                        { autorNome: { $in: regexesAntigos } },
-                        { $set: { autorNome: nomeEscolhido } }
-                    );
-                    await database.collection('workspace_entregas').updateMany(
-                        { alunoNome: { $in: regexesAntigos } },
-                        { $set: { alunoNome: nomeEscolhido } }
-                    );
-                    await database.collection('workspace_entregas_provas').updateMany(
-                        { alunoNome: { $in: regexesAntigos } },
-                        { $set: { alunoNome: nomeEscolhido } }
-                    );
+                    await database.collection('workspace_notificacoes').updateMany({ escolaId, remetenteNome: { $in: regexesAntigos } }, { $set: setNotiRemetente });
+                    await database.collection('workspace_notificacoes').updateMany({ escolaId, destinatarioNome: { $in: regexesAntigos } }, { $set: { destinatarioNome: nomeEscolhido } });
+                    await database.collection('workspace_posts').updateMany({ escolaId, autorNome: { $in: regexesAntigos } }, { $set: { autorNome: nomeEscolhido } });
+                    await database.collection('workspace_chats').updateMany({ escolaId, autorNome: { $in: regexesAntigos } }, { $set: { autorNome: nomeEscolhido } });
+                    await database.collection('workspace_entregas').updateMany({ escolaId, alunoNome: { $in: regexesAntigos } }, { $set: { alunoNome: nomeEscolhido } });
+                    await database.collection('workspace_entregas_provas').updateMany({ escolaId, alunoNome: { $in: regexesAntigos } }, { $set: { alunoNome: nomeEscolhido } });
                 }
 
-                // Se a notificação já está com o nome escolhido mas ainda não tinha a foto gravada nela, injeta a foto!
                 if (fotoAtual) {
                     await database.collection('workspace_notificacoes').updateMany(
-                        { remetenteNome: new RegExp(`^\\s*${nomeEscapado}\\s*$`, 'i') },
+                        { escolaId, remetenteNome: new RegExp(`^\\s*${nomeEscapado}\\s*$`, 'i') },
                         { $set: { remetenteNome: nomeEscolhido, remetenteAvatar: fotoAtual } }
                     );
                 }
 
                 await database.collection('workspace_ingles_stats').updateMany(
-                    { userId: String(u.id) },
+                    { userId: String(u.id), escolaId },
                     { $set: { nome: nomeEscolhido } }
                 );
             }
         }
-        console.log("✅ Auto-Cura Retroativa concluída com sucesso!");
     } catch (e) {
-        _autoCuraExecutada = false;
+        _autoCuraPorEscola.delete(escolaId);
         console.error("Aviso na Auto-Cura Retroativa:", e);
     }
 }
@@ -796,19 +887,21 @@ async function executarAutoCuraRetroativa(database) {
 router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await executarAutoCuraRetroativa(database);
+        const escolaId = obterEscolaWS(req);
+        await executarAutoCuraRetroativa(database, escolaId);
 
-        const nomeRecebido = String(req.params.nomeDono ? req.params.nomeDono : '').trim();
-        const userIdReq = String(req.query.userId || '').trim();
-        const tipoReq = String(req.query.tipo || '').trim();
+        const nomeRecebido = String(req.params.nomeDono || '').trim();
+        const ehAlunoToken = !ehEquipeWS(req);
+        const userIdReq = ehAlunoToken ? String(req.userId || '') : String(req.query.userId || req.userId || '').trim();
+        const tipoReq = ehAlunoToken ? 'Aluno' : String(req.query.tipo || req.userTipo || '').trim();
 
-        const usuarios = await database.collection('usuarios').find({}).toArray();
-        const alunos = await database.collection('alunos').find({}).toArray();
+        const [usuarios, alunos] = await Promise.all([
+            database.collection('usuarios').find({ escolaId }).toArray(),
+            database.collection('alunos').find({ escolaId }).toArray()
+        ]);
 
-        // 1. Dicionário inteligente que mapeia ID, Nome Completo, Login e Nome Escolhido -> { nomeAtual, avatar }
         const mapaIdentidade = {};
         const mapaPorId = {};
-
         const registarVariacao = (chave, nomeEscolhidoAtual, avatarOficial) => {
             if (!chave) return;
             const k = String(chave).trim().toLowerCase();
@@ -833,13 +926,11 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
                 (u.login && a.login && String(a.login).toLowerCase().trim() === String(u.login).toLowerCase().trim()) ||
                 (u.nome && a.nome && String(a.nome).toLowerCase().trim() === String(u.nome).toLowerCase().trim())
             );
-
             const nomeEscolhido = String(u.nome || (fichaAluno && fichaAluno.nome) || u.login || '').trim();
             const avatarAtual = u.avatar || (fichaAluno && fichaAluno.avatar) || null;
 
             if (u.id) mapaPorId[String(u.id)] = { nomeAtual: nomeEscolhido, avatar: avatarAtual };
             if (u.alunoRefId) mapaPorId[String(u.alunoRefId)] = { nomeAtual: nomeEscolhido, avatar: avatarAtual };
-
             registarVariacao(u.nome, nomeEscolhido, avatarAtual);
             registarVariacao(u.login, nomeEscolhido, avatarAtual);
             if (fichaAluno && fichaAluno.nome) {
@@ -850,16 +941,12 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
             }
         });
 
-        // 2. Localiza a conta exata do dono do Sininho priorizando o ID único e o Cargo (Aluno vs Professor/Gestor)
-        let userDono = null;
-        if (userIdReq) {
-            userDono = usuarios.find(u => String(u.id) === userIdReq || String(u.alunoRefId) === userIdReq);
-        }
+        let userDono = userIdReq ? usuarios.find(u => String(u.id) === userIdReq || String(u.alunoRefId) === userIdReq) : null;
         if (!userDono) {
             userDono = usuarios.find(u => {
-                const mesmoNomeOuLogin = String(u.nome || '').trim().toLowerCase() === nomeRecebido.toLowerCase() ||
-                                         String(u.login || '').trim().toLowerCase() === nomeRecebido.toLowerCase();
-                if (!mesmoNomeOuLogin) return false;
+                const mesmo = String(u.nome || '').trim().toLowerCase() === nomeRecebido.toLowerCase() ||
+                    String(u.login || '').trim().toLowerCase() === nomeRecebido.toLowerCase();
+                if (!mesmo) return false;
                 if (tipoReq) return String(u.tipo || 'Aluno').toLowerCase() === tipoReq.toLowerCase();
                 return true;
             });
@@ -868,21 +955,15 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
         const cargoDono = tipoReq || (userDono && userDono.tipo) || 'Aluno';
         const ehAluno = String(cargoDono).toLowerCase() === 'aluno';
 
-        // 🛡️ BARREIRA 1: Se for Aluno e estiver Inativo/Cancelado/Trancado, não devolve nenhuma notificação!
         let alunoDono = null;
         if (ehAluno) {
             if (userDono && userDono.alunoRefId) {
                 alunoDono = alunos.find(a => String(a.id) === String(userDono.alunoRefId) || String(a._id) === String(userDono.alunoRefId));
             }
-            if (!alunoDono && userIdReq) {
-                alunoDono = alunos.find(a => String(a.id) === userIdReq);
-            }
-            if (alunoDono && !ehAlunoAtivo(alunoDono)) {
-                return res.status(200).json([]);
-            }
+            if (!alunoDono && userIdReq) alunoDono = alunos.find(a => String(a.id) === userIdReq);
+            if (alunoDono && !ehAlunoAtivo(alunoDono)) return res.status(200).json([]);
         }
 
-        // 3. Monta os nomes do dono sem misturar com contas de outros cargos!
         const nomesDoDono = new Set([nomeRecebido]);
         if (userDono) {
             if (userDono.nome) nomesDoDono.add(userDono.nome.trim());
@@ -890,27 +971,10 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
             if (alunoDono && alunoDono.nome) nomesDoDono.add(alunoDono.nome.trim());
         }
 
-        // Se for Aluno, remove da busca qualquer nome que pertença a um Professor ou Gestor
-        if (ehAluno) {
-            usuarios.forEach(u => {
-                if (u.tipo === 'Professor' || u.tipo === 'Gestor') {
-                    const nomeProf = String(u.nome || '').trim();
-                    const loginProf = String(u.login || '').trim();
-                    if (userDono && String(u.id) !== String(userDono.id)) {
-                        if (nomeProf && nomeProf.toLowerCase() !== String(userDono.login || '').toLowerCase()) {
-                            // Mantém isolamento por ID caso tenham nomes iguais
-                        }
-                    }
-                }
-            });
-        }
-
-        const regexesDono = Array.from(nomesDoDono).filter(Boolean).map(n => {
-            const limpo = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            return new RegExp(`^\\s*${limpo}\\s*$`, 'i');
-        });
+        const regexesDono = Array.from(nomesDoDono).filter(Boolean).map(n => new RegExp(`^\\s*${escapeRegexWS(n)}\\s*$`, 'i'));
 
         const notificacoesBrutas = await database.collection('workspace_notificacoes').find({
+            escolaId,
             $or: [
                 { destinatarioNome: { $in: regexesDono } },
                 { loginDestino: { $in: regexesDono } },
@@ -919,10 +983,7 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
             lida: false
         }).sort({ data: -1 }).limit(60).toArray();
 
-        // 🛡️ BARREIRA 2: Filtro estrito de isolamento entre Aluno e Professor/Gestor
-        const idsProfessores = new Set(
-            usuarios.filter(u => u.tipo === 'Professor' || u.tipo === 'Gestor').map(u => String(u.id))
-        );
+        const idsProfessores = new Set(usuarios.filter(u => u.tipo === 'Professor' || u.tipo === 'Gestor').map(u => String(u.id)));
         const nomesProfessores = new Set(
             usuarios.filter(u => u.tipo === 'Professor' || u.tipo === 'Gestor')
                 .flatMap(u => [String(u.nome || '').trim().toLowerCase(), String(u.login || '').trim().toLowerCase()])
@@ -930,35 +991,23 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
         );
 
         const notificacoesIsoladas = notificacoesBrutas.filter(n => {
-            // Se a notificação tem destinatarioId gravado, tem de bater exatamente com o utilizador logado
-            if (n.destinatarioId && userIdReq && String(n.destinatarioId) !== userIdReq) {
-                return false;
-            }
+            if (n.destinatarioId && userIdReq && String(n.destinatarioId) !== userIdReq) return false;
             if (ehAluno) {
-                // Bloqueia qualquer notificação marcada para Professor/Gestor
                 if (n.destinatarioTipo && String(n.destinatarioTipo).toLowerCase() !== 'aluno') return false;
                 if (n.destinatarioId && idsProfessores.has(String(n.destinatarioId))) return false;
-
-                // Bloqueia origens e mensagens que são exclusivas de Professores (ex: entregas de tarefas de alunos)
                 if (['lousa_espera', 'acesso_online'].includes(n.origem)) return false;
                 const msgLower = String(n.mensagem || '').toLowerCase();
-                if (msgLower.includes('enviou o exercício intitulado') || msgLower.includes('já está disponível na área de exercícios')) {
-                    return false;
-                }
+                if (msgLower.includes('enviou o exercício intitulado') || msgLower.includes('já está disponível na área de exercícios')) return false;
 
-                // Se o aluno por acaso tiver o mesmo nome de um professor e a notificação não for da sua própria conta
                 const destLower = String(n.destinatarioNome || '').trim().toLowerCase();
                 const meuLoginLower = String(userDono?.login || '').trim().toLowerCase();
                 if (nomesProfessores.has(destLower) && destLower !== meuLoginLower && !n.destinatarioId) {
-                    if (n.origem === 'tarefa' && !msgLower.includes('agendou') && !msgLower.includes('atualizou') && !msgLower.includes('modificações')) {
-                        return false;
-                    }
+                    if (n.origem === 'tarefa' && !msgLower.includes('agendou') && !msgLower.includes('atualizou') && !msgLower.includes('modificações')) return false;
                 }
             }
             return true;
         });
 
-        // 4. Traduz qualquer remetente para o Nome Escolhido e Foto Atual
         const notificacoesCuradas = notificacoesIsoladas.map(n => {
             const remBruto = String(n.remetenteNome || '').trim();
             const matchApelido = remBruto.match(/^(.*?)\s*\(@([^)]+)\)\s*$/);
@@ -972,15 +1021,9 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
                 || null;
 
             if (infoRem) {
-                return {
-                    ...n,
-                    remetenteNome: infoRem.nomeAtual || (matchApelido ? matchApelido[2].trim() : n.remetenteNome),
-                    remetenteAvatar: infoRem.avatar || n.remetenteAvatar || null
-                };
+                return { ...n, remetenteNome: infoRem.nomeAtual || (matchApelido ? matchApelido[2].trim() : n.remetenteNome), remetenteAvatar: infoRem.avatar || n.remetenteAvatar || null };
             }
-            if (matchApelido) {
-                return { ...n, remetenteNome: matchApelido[2].trim() };
-            }
+            if (matchApelido) return { ...n, remetenteNome: matchApelido[2].trim() };
             return n;
         });
 
@@ -991,7 +1034,10 @@ router.get('/notificacoes/:nomeDono', verificarToken, async (req, res) => {
 router.put('/notificacoes/:id/ler', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_notificacoes').updateOne({ id: req.params.id }, { $set: { lida: true } });
+        await database.collection('workspace_notificacoes').updateOne(
+            { id: req.params.id, escolaId: obterEscolaWS(req) },
+            { $set: { lida: true } }
+        );
         res.status(200).json({ success: true });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
@@ -999,14 +1045,13 @@ router.put('/notificacoes/:id/ler', verificarToken, async (req, res) => {
 router.put('/notificacoes/usuario/:nomeDono/ler-todas', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        const nomeLimpo = String(req.params.nomeDono ? req.params.nomeDono : '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escolaId = obterEscolaWS(req);
+        const nomeLimpo = escapeRegexWS(String(req.params.nomeDono || '').trim());
         const regexNome = new RegExp(`^${nomeLimpo}$`, 'i');
         await database.collection('workspace_notificacoes').updateMany(
             {
-                $or: [
-                    { destinatarioNome: { $regex: regexNome } },
-                    { loginDestino: { $regex: regexNome } }
-                ],
+                escolaId,
+                $or: [{ destinatarioNome: { $regex: regexNome } }, { loginDestino: { $regex: regexNome } }],
                 lida: false
             },
             { $set: { lida: true } }
@@ -1016,56 +1061,46 @@ router.put('/notificacoes/usuario/:nomeDono/ler-todas', verificarToken, async (r
 });
 
 // ============================================================================
-// ⚙️ ROTA DE ALTERAÇÃO DE SENHA, AVATAR E NOME (PERFIL)
+// ⚙️ PERFIL (SEMPRE VINCULADO AO PRÓPRIO req.userId DO JWT)
 // ============================================================================
 router.put('/perfil', verificarToken, async (req, res) => {
     try {
-        const { id, alunoRefId, senhaAtual, novaSenha } = req.body;
+        const { senhaAtual, novaSenha } = req.body || {};
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        
+
         const senhaLimpa = String(senhaAtual || '').trim();
         const novaSenhaLimpa = String(novaSenha || '').trim();
 
-        if (!senhaLimpa || !novaSenhaLimpa) {
-            return res.status(400).json({ error: 'Preencha a senha atual e a nova senha.' });
-        }
+        if (!senhaLimpa || !novaSenhaLimpa) return res.status(400).json({ error: 'Preencha a senha atual e a nova senha.' });
+        if (novaSenhaLimpa.length < 6) return res.status(400).json({ error: 'A nova senha deve ter pelo menos 6 caracteres.' });
 
-        const user = await database.collection('usuarios').findOne({ id: id });
+        const user = await database.collection('usuarios').findOne({ id: userId, escolaId });
         if (!user) return res.status(404).json({ error: 'Conta de acesso não encontrada.' });
 
         let bcrypt;
-        try { bcrypt = require('bcrypt'); } catch(e) { try { bcrypt = require('bcryptjs'); } catch(e) { bcrypt = null; } }
+        try { bcrypt = require('bcrypt'); } catch (e) { try { bcrypt = require('bcryptjs'); } catch (e2) { bcrypt = null; } }
 
         let senhaCorreta = false;
-        let novaSenhaParaGuardar = novaSenhaLimpa; 
+        let novaSenhaParaGuardar = novaSenhaLimpa;
 
         if (bcrypt && user.senha && String(user.senha).startsWith('$2')) {
             senhaCorreta = await bcrypt.compare(senhaLimpa, user.senha);
             if (senhaCorreta) novaSenhaParaGuardar = await bcrypt.hash(novaSenhaLimpa, 10);
         } else {
-            const senhasValidas = [
-                String(user.senha || '').trim(),
-                String(user.senha_provisoria || '').trim(),
-                String(user.senhaProvisoria || '').trim()
-            ].filter(Boolean);
+            const senhasValidas = [String(user.senha || '').trim(), String(user.senha_provisoria || '').trim(), String(user.senhaProvisoria || '').trim()].filter(Boolean);
             senhaCorreta = senhasValidas.includes(senhaLimpa) || senhasValidas.includes(String(Number(senhaLimpa)));
-            if (senhaCorreta && bcrypt) {
-                novaSenhaParaGuardar = await bcrypt.hash(novaSenhaLimpa, 10);
-            }
+            if (senhaCorreta && bcrypt) novaSenhaParaGuardar = await bcrypt.hash(novaSenhaLimpa, 10);
         }
 
         if (!senhaCorreta) return res.status(400).json({ error: 'A senha atual está incorreta. Verifique e tente novamente.' });
 
-        const updateDoc = {
-            $set: { senha: novaSenhaParaGuardar },
-            $unset: { senha_provisoria: "", senhaProvisoria: "" } 
-        };
+        const updateDoc = { $set: { senha: novaSenhaParaGuardar }, $unset: { senha_provisoria: "", senhaProvisoria: "" } };
+        await database.collection('usuarios').updateOne({ id: userId, escolaId }, updateDoc);
 
-        await database.collection('usuarios').updateOne({ id: id }, updateDoc);
-        
-        const refIdFinal = alunoRefId || user.alunoRefId;
-        if (refIdFinal) {
-            await database.collection('alunos').updateOne({ id: String(refIdFinal) }, updateDoc);
+        if (user.alunoRefId) {
+            await database.collection('alunos').updateOne({ id: String(user.alunoRefId), escolaId }, updateDoc);
         }
 
         res.status(200).json({ success: true });
@@ -1074,30 +1109,29 @@ router.put('/perfil', verificarToken, async (req, res) => {
 
 router.put('/perfil/avatar', verificarToken, async (req, res) => {
     try {
-        const { id, alunoRefId, avatarUrl } = req.body; 
+        const { avatarUrl } = req.body || {};
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
 
-        const user = await database.collection('usuarios').findOne({ id: id });
-        await database.collection('usuarios').updateOne({ id: id }, { $set: { avatar: avatarUrl } });
+        const user = await database.collection('usuarios').findOne({ id: userId, escolaId });
+        if (!user) return res.status(404).json({ error: 'Usuário não encontrado.' });
 
-        const refId = alunoRefId || (user && user.alunoRefId ? user.alunoRefId : null);
-        if (refId) {
-            await database.collection('alunos').updateOne({ id: String(refId) }, { $set: { avatar: avatarUrl } });
+        await database.collection('usuarios').updateOne({ id: userId, escolaId }, { $set: { avatar: avatarUrl } });
+        if (user.alunoRefId) {
+            await database.collection('alunos').updateOne({ id: String(user.alunoRefId), escolaId }, { $set: { avatar: avatarUrl } });
         }
 
-        const nomeAtual = user ? (user.nome || user.login) : null;
-        const escolaId = user ? (user.escolaId || 'DEFAULT') : 'DEFAULT';
-
-        // Dispara atualização em tempo real para todos os ecrãs abertos
+        const nomeAtual = user.nome || user.login;
         if (global.workspaceStream && nomeAtual) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'PERFIL_ATUALIZADO',
-                userId: id,
+                userId,
                 nomeAntigo: nomeAtual,
                 novoNome: nomeAtual,
-                login: user ? user.login : '',
+                login: user.login || '',
                 avatar: avatarUrl,
-                escolaId: escolaId
+                escolaId
             });
         }
 
@@ -1105,36 +1139,32 @@ router.put('/perfil/avatar', verificarToken, async (req, res) => {
     } catch (error) { res.status(500).json({ error: 'Erro ao guardar a foto de perfil.' }); }
 });
 
-// ============================================================================
-// 🙍 PERFIL: BUSCAR INFO PÚBLICA E ATUALIZAR BIO
-// ============================================================================
 router.get('/perfil/info/:identificador', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const idBusca = req.params.identificador;
-        
-        const user = await database.collection('usuarios').findOne({ $or: [{ id: idBusca }, { nome: idBusca }, { login: idBusca }] });
-        const aluno = await database.collection('alunos').findOne({ $or: [{ id: idBusca }, { nome: idBusca }, { login: idBusca }, ...(user && user.alunoRefId ? [{ id: String(user.alunoRefId) }] : [])] });
-        
-        // Se o aluno foi cancelado/trancado/excluído no sistema principal, avisa o aparelho para encerrar a sessão
+
+        const user = await database.collection('usuarios').findOne({ escolaId, $or: [{ id: idBusca }, { nome: idBusca }, { login: idBusca }] });
+        const aluno = await database.collection('alunos').findOne({
+            escolaId,
+            $or: [{ id: idBusca }, { nome: idBusca }, { login: idBusca }, ...(user && user.alunoRefId ? [{ id: String(user.alunoRefId) }] : [])]
+        });
+
         if (aluno && !ehAlunoAtivo(aluno)) {
             return res.status(403).json({ error: 'Matrícula inativa.', revogado: true });
         }
 
-        let perfilFinal = user || aluno;
-        
+        const perfilFinal = user || aluno;
         if (perfilFinal) {
-            let stats = perfilFinal.arenaStats;
-            if (!stats && user && user.arenaStats) stats = user.arenaStats;
-            if (!stats && aluno && aluno.arenaStats) stats = aluno.arenaStats;
-
+            const stats = perfilFinal.arenaStats || user?.arenaStats || aluno?.arenaStats || null;
             const nomeEscolhido = (user && user.nome) ? user.nome : (perfilFinal.nome || perfilFinal.login || 'Utilizador');
             const avatarReal = (user && user.avatar !== undefined) ? user.avatar : (aluno && aluno.avatar ? aluno.avatar : null);
             const turmaAtual = (aluno && aluno.turma) ? aluno.turma : (user && user.turma ? user.turma : null);
             const turmasAtuais = (aluno && aluno.turmas) ? aluno.turmas : (user && user.turmas ? user.turmas : null);
 
-            res.status(200).json({ 
-                success: true, 
+            res.status(200).json({
+                success: true,
                 id: user ? user.id : perfilFinal.id,
                 alunoRefId: (user && user.alunoRefId) ? user.alunoRefId : (aluno ? aluno.id : null),
                 nome: nomeEscolhido,
@@ -1144,144 +1174,110 @@ router.get('/perfil/info/:identificador', verificarToken, async (req, res) => {
                 avatar: avatarReal,
                 turma: turmaAtual,
                 turmas: turmasAtuais,
-                arenaStats: stats || null
+                arenaStats: stats
             });
         } else {
             res.status(404).json({ error: 'Usuário não encontrado.', revogado: true });
         }
-    } catch (error) { 
-        res.status(500).json({ error: 'Erro ao buscar perfil.' }); 
-    }
+    } catch (error) { res.status(500).json({ error: 'Erro ao buscar perfil.' }); }
 });
 
 router.put('/perfil/bio', verificarToken, async (req, res) => {
     try {
-        const { id, bio } = req.body;
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        const bioSegura = String(bio).substring(0, 150);
-        
-        await database.collection('usuarios').updateOne({ id: id }, { $set: { bio: bioSegura } });
+        const bioSegura = String(req.body?.bio || '').substring(0, 150);
+
+        await database.collection('usuarios').updateOne({ id: userId, escolaId }, { $set: { bio: bioSegura } });
         res.status(200).json({ success: true, bio: bioSegura });
-    } catch (error) { 
-        res.status(500).json({ error: 'Erro ao atualizar a frase de perfil.' }); 
-    }
+    } catch (error) { res.status(500).json({ error: 'Erro ao atualizar a frase de perfil.' }); }
 });
 
-// ============================================================================
-// ✏️ PERFIL: ALTERAR NOME DO UTILIZADOR E SINCRONIZAR FEED/COMENTÁRIOS
-// ============================================================================
 router.put('/perfil/nome', verificarToken, async (req, res) => {
     try {
-        const { id, novoNome } = req.body;
-        
-        if (!id || !novoNome) {
-            return res.status(400).json({ error: 'Faltam dados obrigatórios para atualizar o nome.' });
-        }
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
+        const nomeLimpo = String(req.body?.novoNome || '').trim();
+        if (!userId || !nomeLimpo) return res.status(400).json({ error: 'Faltam dados obrigatórios para atualizar o nome.' });
 
         const database = await connectDB();
-        const nomeLimpo = String(novoNome).trim();
-        
-        const userAntigo = await database.collection('usuarios').findOne({ id: id });
-        const nomeAntigo = userAntigo ? (userAntigo.nome || userAntigo.login) : null;
-        const loginUsuario = userAntigo ? userAntigo.login : null;
-        const escolaId = userAntigo ? (userAntigo.escolaId || 'DEFAULT') : 'DEFAULT';
+        const userAntigo = await database.collection('usuarios').findOne({ id: userId, escolaId });
+        if (!userAntigo) return res.status(404).json({ error: 'Usuário não encontrado.' });
 
-        // 1. Atualiza o nome na coleção 'usuarios' (preservando a coleção 'alunos' da secretaria)
-        await database.collection('usuarios').updateOne(
-            { id: id },
-            { $set: { nome: nomeLimpo } }
-        );
+        const nomeAntigo = userAntigo.nome || userAntigo.login;
+        const loginUsuario = userAntigo.login;
 
-        // 2. Atualiza o nome nos Posts, Comentários, Chats e Notificações do Sininho!
+        await database.collection('usuarios').updateOne({ id: userId, escolaId }, { $set: { nome: nomeLimpo } });
+
         const nomesAnteriores = [nomeAntigo, loginUsuario].filter(Boolean);
         if (nomesAnteriores.length > 0) {
+            await database.collection('workspace_posts').updateMany({ escolaId, autorNome: { $in: nomesAnteriores } }, { $set: { autorNome: nomeLimpo } });
             await database.collection('workspace_posts').updateMany(
-                { autorNome: { $in: nomesAnteriores } },
-                { $set: { autorNome: nomeLimpo } }
-            );
-
-            await database.collection('workspace_posts').updateMany(
-                { "comentarios.autorNome": { $in: nomesAnteriores } },
+                { escolaId, "comentarios.autorNome": { $in: nomesAnteriores } },
                 { $set: { "comentarios.$[elem].autorNome": nomeLimpo } },
                 { arrayFilters: [{ "elem.autorNome": { $in: nomesAnteriores } }] }
             );
-
-            await database.collection('workspace_chats').updateMany(
-                { autorNome: { $in: nomesAnteriores } },
-                { $set: { autorNome: nomeLimpo } }
-            );
-
-            // 🔔 Sincroniza o nome nas notificações enviadas e recebidas no Sininho
-            await database.collection('workspace_notificacoes').updateMany(
-                { remetenteNome: { $in: nomesAnteriores } },
-                { $set: { remetenteNome: nomeLimpo } }
-            );
-
-            await database.collection('workspace_notificacoes').updateMany(
-                { destinatarioNome: { $in: nomesAnteriores } },
-                { $set: { destinatarioNome: nomeLimpo } }
-            );
+            await database.collection('workspace_chats').updateMany({ escolaId, autorNome: { $in: nomesAnteriores } }, { $set: { autorNome: nomeLimpo } });
+            await database.collection('workspace_notificacoes').updateMany({ escolaId, remetenteNome: { $in: nomesAnteriores } }, { $set: { remetenteNome: nomeLimpo } });
+            await database.collection('workspace_notificacoes').updateMany({ escolaId, destinatarioNome: { $in: nomesAnteriores } }, { $set: { destinatarioNome: nomeLimpo } });
         }
 
-        await database.collection('workspace_ingles_stats').updateMany(
-            { userId: id },
-            { $set: { nome: nomeLimpo } }
-        );
+        await database.collection('workspace_ingles_stats').updateMany({ userId, escolaId }, { $set: { nome: nomeLimpo } });
 
-        // 3. Descobre o avatar atual (seja de 'usuarios' ou de 'alunos') para enviá-lo já garantido
-        let avatarAtual = userAntigo ? userAntigo.avatar : null;
-        if (!avatarAtual && userAntigo && userAntigo.alunoRefId) {
-            const fichaAluno = await database.collection('alunos').findOne({ id: String(userAntigo.alunoRefId) });
+        let avatarAtual = userAntigo.avatar || null;
+        if (!avatarAtual && userAntigo.alunoRefId) {
+            const fichaAluno = await database.collection('alunos').findOne({ id: String(userAntigo.alunoRefId), escolaId });
             if (fichaAluno && fichaAluno.avatar) avatarAtual = fichaAluno.avatar;
         }
 
-        // 4. Emite evento em tempo real para atualizar todos os ecrãs instantaneamente
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'PERFIL_ATUALIZADO',
-                userId: id,
-                nomeAntigo: nomeAntigo,
+                userId,
+                nomeAntigo,
                 novoNome: nomeLimpo,
                 login: loginUsuario || '',
-                avatar: avatarAtual || null,
-                escolaId: escolaId
+                avatar: avatarAtual,
+                escolaId
             });
         }
 
-        res.status(200).json({ success: true, nomeAntigo: nomeAntigo, novoNome: nomeLimpo, avatar: avatarAtual || null });
-    } catch (error) { 
+        res.status(200).json({ success: true, nomeAntigo, novoNome: nomeLimpo, avatar: avatarAtual });
+    } catch (error) {
         console.error("Erro ao atualizar o nome:", error);
-        res.status(500).json({ error: 'Erro interno ao atualizar o nome na Base de Dados.' }); 
+        res.status(500).json({ error: 'Erro interno ao atualizar o nome na Base de Dados.' });
     }
 });
 
 // ============================================================================
-// 💬 GESTÃO DE FEEDBACKS DO PROFESSOR (EDITAR E APAGAR) E ENTREGAS
+// 💬 GESTÃO DE FEEDBACKS DO PROFESSOR E ENTREGAS (RBAC + ESCOLA)
 // ============================================================================
-router.put('/entregas/:entregaId/feedback/:feedbackId', verificarToken, async (req, res) => {
+router.put('/entregas/:entregaId/feedback/:feedbackId', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        const { texto } = req.body;
+        const escolaId = obterEscolaWS(req);
         await database.collection('workspace_entregas').updateOne(
-            { id: req.params.entregaId, "feedbacks.id": req.params.feedbackId },
-            { $set: { "feedbacks.$.texto": texto } }
+            { id: req.params.entregaId, escolaId, "feedbacks.id": req.params.feedbackId },
+            { $set: { "feedbacks.$.texto": req.body.texto } }
         );
         if (global.workspaceStream) {
-            global.workspaceStream.emit('evento_realtime', { type: 'NOVO_FEEDBACK', entregaId: req.params.entregaId, escolaId: 'DEFAULT' });
+            global.workspaceStream.emit('evento_realtime', { type: 'NOVO_FEEDBACK', entregaId: req.params.entregaId, escolaId });
         }
         res.status(200).json({ success: true });
     } catch (e) { res.status(500).json({ error: 'Erro ao editar feedback.' }); }
 });
 
-router.delete('/entregas/:entregaId/feedback/:feedbackId', verificarToken, async (req, res) => {
+router.delete('/entregas/:entregaId/feedback/:feedbackId', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
         await database.collection('workspace_entregas').updateOne(
-            { id: req.params.entregaId },
+            { id: req.params.entregaId, escolaId },
             { $pull: { feedbacks: { id: req.params.feedbackId } } }
         );
         if (global.workspaceStream) {
-            global.workspaceStream.emit('evento_realtime', { type: 'NOVO_FEEDBACK', entregaId: req.params.entregaId, escolaId: 'DEFAULT' });
+            global.workspaceStream.emit('evento_realtime', { type: 'NOVO_FEEDBACK', entregaId: req.params.entregaId, escolaId });
         }
         res.status(200).json({ success: true });
     } catch (e) { res.status(500).json({ error: 'Erro ao apagar feedback.' }); }
@@ -1290,28 +1286,34 @@ router.delete('/entregas/:entregaId/feedback/:feedbackId', verificarToken, async
 router.post('/entregas', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        const novaEntrega = { ...req.body, id: crypto.randomUUID(), dataEntrega: new Date().toISOString() };
+        const escolaId = obterEscolaWS(req);
+        const novaEntrega = {
+            ...req.body,
+            id: crypto.randomUUID(),
+            escolaId,
+            alunoId: ehEquipeWS(req) ? (req.body.alunoId || req.userId) : String(req.userId),
+            dataEntrega: new Date().toISOString()
+        };
         await database.collection('workspace_entregas').insertOne(novaEntrega);
 
         try {
-            const escolaId = novaEntrega.escolaId || 'DEFAULT';
-            const nomeAluno = novaEntrega.alunoNome || 'Um aluno';
+            const nomeAluno = novaEntrega.alunoNome || req.usuarioNome || 'Um aluno';
             const tituloTarefa = novaEntrega.eventoTitulo || 'uma tarefa';
             const turmaNome = novaEntrega.turmaNome || 'a sua turma';
 
-            const professoresEGestores = await database.collection('usuarios').find({ 
-                escolaId: escolaId,
+            const professoresEGestores = await database.collection('usuarios').find({
+                escolaId,
                 tipo: { $in: ['Professor', 'Gestor'] }
             }).toArray();
 
-          if (professoresEGestores.length > 0) {
+            if (professoresEGestores.length > 0) {
                 const nomesDestinatarios = [];
                 const notificacoesArray = professoresEGestores.map(prof => {
                     const nomeProf = prof.nome || prof.login;
                     if (nomeProf) nomesDestinatarios.push(nomeProf);
                     return {
                         id: crypto.randomUUID(),
-                        escolaId: escolaId,
+                        escolaId,
                         destinatarioId: String(prof.id || ''),
                         destinatarioTipo: prof.tipo || 'Professor',
                         destinatarioNome: nomeProf,
@@ -1331,11 +1333,12 @@ router.post('/entregas', verificarToken, async (req, res) => {
                         type: 'NOVA_NOTIFICACAO',
                         destinatarios: nomesDestinatarios,
                         destinatariosTipo: 'Professor',
-                        escolaId: escolaId
+                        escolaId
                     });
                 }
             }
-        } catch (erroNoti) { console.error("Aviso: Falha ao notificar professores sobre a entrega.", erroNoti); }
+        } catch (erroNoti) {}
+
         res.status(201).json({ success: true, entrega: novaEntrega });
     } catch (error) { res.status(500).json({ error: 'Erro interno.' }); }
 });
@@ -1343,15 +1346,24 @@ router.post('/entregas', verificarToken, async (req, res) => {
 router.get('/entregas/verificar/:eventoId/:alunoId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        const entrega = await database.collection('workspace_entregas').findOne({ eventoId: req.params.eventoId, alunoId: req.params.alunoId });
+        const escolaId = obterEscolaWS(req);
+        const alunoIdAlvo = ehEquipeWS(req) ? req.params.alunoId : String(req.userId);
+        const entrega = await database.collection('workspace_entregas').findOne({
+            eventoId: req.params.eventoId,
+            alunoId: alunoIdAlvo,
+            escolaId
+        });
         res.status(200).json(entrega ? { entregue: true, detalhes: entrega } : { entregue: false });
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
 
-router.get('/entregas/tarefa/:eventoId', verificarToken, async (req, res) => {
+router.get('/entregas/tarefa/:eventoId', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        const entregas = await database.collection('workspace_entregas').find({ eventoId: req.params.eventoId }).sort({ dataEntrega: -1 }).toArray();
+        const entregas = await database.collection('workspace_entregas')
+            .find({ eventoId: req.params.eventoId, escolaId: obterEscolaWS(req) })
+            .sort({ dataEntrega: -1 })
+            .toArray();
         res.status(200).json(entregas);
     } catch (error) { res.status(500).json({ error: 'Erro.' }); }
 });
@@ -1359,43 +1371,45 @@ router.get('/entregas/tarefa/:eventoId', verificarToken, async (req, res) => {
 router.get('/entregas/:id', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const entrega = await db.collection('workspace_entregas').findOne({ id: req.params.id });
+        const entrega = await db.collection('workspace_entregas').findOne({ id: req.params.id, escolaId: obterEscolaWS(req) });
         if (!entrega) return res.status(404).json({ error: 'Entrega não encontrada' });
+        if (!ehEquipeWS(req) && String(entrega.alunoId) !== String(req.userId)) {
+            return res.status(403).json({ error: 'Acesso negado.' });
+        }
         res.status(200).json({ success: true, entrega });
     } catch (error) { res.status(500).json({ error: 'Erro ao buscar entrega.' }); }
 });
 
-router.post('/entregas/:id/feedback', verificarToken, async (req, res) => {
+router.post('/entregas/:id/feedback', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const db = await connectDB();
-        const { texto, professorNome } = req.body;
+        const escolaId = obterEscolaWS(req);
+        const { texto, professorNome } = req.body || {};
         const entregaId = req.params.id;
 
-        const entrega = await db.collection('workspace_entregas').findOne({ id: entregaId });
+        const entrega = await db.collection('workspace_entregas').findOne({ id: entregaId, escolaId });
         if (!entrega) return res.status(404).json({ error: 'Entrega não encontrada.' });
 
-        const novoFeedback = { id: crypto.randomUUID(), autorNome: professorNome || 'Professor', texto: texto, data: new Date().toISOString() };
-
-        await db.collection('workspace_entregas').updateOne(
-            { id: entregaId },
-            { $push: { feedbacks: novoFeedback } }
-        );
-
-        const escolaId = entrega.escolaId || 'DEFAULT';
-        const eventoId = entrega.eventoId;
-        const nomeAluno = entrega.alunoNome;
+        const novoFeedback = { id: crypto.randomUUID(), autorNome: professorNome || req.usuarioNome || 'Professor', texto, data: new Date().toISOString() };
+        await db.collection('workspace_entregas').updateOne({ id: entregaId, escolaId }, { $push: { feedbacks: novoFeedback } });
 
         const notificacao = {
-            id: 'notif_fb_' + Date.now(), escolaId: escolaId, destinatarioNome: nomeAluno, remetenteNome: professorNome,
+            id: 'notif_fb_' + crypto.randomUUID(),
+            escolaId,
+            destinatarioNome: entrega.alunoNome,
+            remetenteNome: novoFeedback.autorNome,
             mensagem: `avaliou e enviou um feedback no seu exercício: "${entrega.eventoTitulo}"`,
-            origem: 'feedback_tarefa', origemId: `${eventoId}|${entrega.id}`, destinoNome: 'Área de Exercícios', lida: false, data: new Date().toISOString()
+            origem: 'feedback_tarefa',
+            origemId: `${entrega.eventoId}|${entrega.id}`,
+            destinoNome: 'Área de Exercícios',
+            lida: false,
+            data: new Date().toISOString()
         };
-
         await db.collection('workspace_notificacoes').insertOne(notificacao);
 
         if (global.workspaceStream) {
-            global.workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: [nomeAluno], escolaId: escolaId });
-            global.workspaceStream.emit('evento_realtime', { type: 'NOVO_FEEDBACK', entregaId: entregaId, feedback: novoFeedback, escolaId: escolaId });
+            global.workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: [entrega.alunoNome], escolaId });
+            global.workspaceStream.emit('evento_realtime', { type: 'NOVO_FEEDBACK', entregaId, feedback: novoFeedback, escolaId });
         }
 
         res.status(201).json({ success: true, feedback: novoFeedback });
@@ -1403,28 +1417,29 @@ router.post('/entregas/:id/feedback', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 🎭 RADAR DE AVATARES (Filtro Rigoroso: Apenas Alunos Ativos com Login)
+// 🎭 RADAR DE AVATARES (ISOLADO POR ESCOLA)
 // ============================================================================
 router.get('/avatars', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await executarAutoCuraRetroativa(database);
+        const escolaId = obterEscolaWS(req);
+        await executarAutoCuraRetroativa(database, escolaId);
 
         const mapaAvatars = {};
-        const alunosTodos = await database.collection('alunos').find({}).toArray();
+        const [alunosTodos, usuariosTodos] = await Promise.all([
+            database.collection('alunos').find({ escolaId }).toArray(),
+            database.collection('usuarios').find({ escolaId }).toArray()
+        ]);
         const alunos = alunosTodos.filter(ehAlunoAtivo);
         const idsAlunosInativos = new Set(alunosTodos.filter(a => !ehAlunoAtivo(a)).map(a => String(a.id)));
-
-        const usuariosTodos = await database.collection('usuarios').find({}).toArray();
         const usuarios = usuariosTodos.filter(u => !(u.alunoRefId && idsAlunosInativos.has(String(u.alunoRefId))));
-        
+
         const guardarFotoSegura = (chave, urlFoto) => {
             if (!chave || !urlFoto) return;
             const k = String(chave).trim();
             if (k) mapaAvatars[k] = urlFoto;
         };
 
-        // 1. Mapeia fotos da ficha de alunos
         alunos.forEach(aluno => {
             if (aluno.avatar) {
                 guardarFotoSegura(aluno.nome, aluno.avatar);
@@ -1432,7 +1447,6 @@ router.get('/avatars', verificarToken, async (req, res) => {
             }
         });
 
-        // 2. Mapeia fotos da coleção 'usuarios' (associando ao Nome Escolhido, ao Login e ao Nome Completo da matrícula)
         usuarios.forEach(u => {
             const fichaAluno = alunos.find(a =>
                 (u.alunoRefId && (String(a.id) === String(u.alunoRefId) || String(a._id) === String(u.alunoRefId))) ||
@@ -1440,52 +1454,44 @@ router.get('/avatars', verificarToken, async (req, res) => {
                 (u.login && a.login && String(a.login).toLowerCase().trim() === String(u.login).toLowerCase().trim()) ||
                 (u.nome && a.nome && String(a.nome).toLowerCase().trim() === String(u.nome).toLowerCase().trim())
             );
-
             const fotoFinal = u.avatar || (fichaAluno && fichaAluno.avatar) || null;
             if (fotoFinal) {
                 guardarFotoSegura(u.nome, fotoFinal);
                 guardarFotoSegura(u.login, fotoFinal);
                 if (fichaAluno && fichaAluno.nome) {
                     guardarFotoSegura(fichaAluno.nome, fotoFinal);
-                    if (u.nome) {
-                        guardarFotoSegura(`${fichaAluno.nome.trim()} (@${u.nome.trim()})`, fotoFinal);
-                    }
+                    if (u.nome) guardarFotoSegura(`${fichaAluno.nome.trim()} (@${u.nome.trim()})`, fotoFinal);
                 }
             }
         });
-        
+
         res.status(200).json(mapaAvatars);
-    } catch (error) { 
-        res.status(500).json({ error: 'Erro ao carregar o diretório de utilizadores.' }); 
-    }
+    } catch (error) { res.status(500).json({ error: 'Erro ao carregar o diretório de utilizadores.' }); }
 });
 
 // ============================================================================
-// 📝 CRIAR E GERIR TAREFAS / EXERCÍCIOS
+// 📝 CRIAR E GERIR TAREFAS / EXERCÍCIOS (RESTRITO À EQUIPE + ESCOLA)
 // ============================================================================
-router.post('/eventos', verificarToken, async (req, res) => {
+router.post('/eventos', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const db = await connectDB();
-        const novoEvento = { ...req.body, id: crypto.randomUUID(), dataCriacao: new Date().toISOString() };
+        const escolaId = obterEscolaWS(req);
+        const novoEvento = { ...req.body, id: crypto.randomUUID(), escolaId, dataCriacao: new Date().toISOString() };
         await db.collection('eventos').insertOne(novoEvento);
 
         try {
-            const escola = req.body.escolaId || 'DEFAULT'; 
             const tituloTarefa = req.body.titulo || 'Novo Exercício';
-            const autorDaTarefa = req.body.autorNome || 'Professor';
+            const autorDaTarefa = req.body.autorNome || req.usuarioNome || 'Professor';
             const destinoTarefa = req.body.turma || 'global';
             const destinoNomeTarefa = req.body.turmaNome || 'Geral';
 
-            const alunos = (await db.collection('alunos').find({ escolaId: escola }).toArray()).filter(ehAlunoAtivo);
-            let alunosAlvo = [];
-            if (destinoTarefa === 'global') {
-                alunosAlvo = alunos;
-            } else {
-                alunosAlvo = alunos.filter(a => {
+            const alunos = (await db.collection('alunos').find({ escolaId }).toArray()).filter(ehAlunoAtivo);
+            const alunosAlvo = destinoTarefa === 'global'
+                ? alunos
+                : alunos.filter(a => {
                     const minhasTurmas = Array.isArray(a.turmas) ? a.turmas : [a.turmas, a.turma, a.turmaId];
                     return minhasTurmas.some(t => String(t).toLowerCase() === String(destinoTarefa).toLowerCase() || String(t).toLowerCase() === String(destinoNomeTarefa).toLowerCase());
                 });
-            }
 
             if (alunosAlvo.length > 0) {
                 const nomesDestinatarios = [];
@@ -1493,17 +1499,23 @@ router.post('/eventos', verificarToken, async (req, res) => {
                     const nomeAluno = aluno.nome || aluno.login;
                     if (nomeAluno) nomesDestinatarios.push(nomeAluno);
                     return {
-                        id: 'notif_' + Date.now() + Math.random().toString(36).substring(7),
-                        escolaId: escola, destinatarioNome: nomeAluno, remetenteNome: autorDaTarefa,
+                        id: 'notif_' + crypto.randomUUID(),
+                        escolaId,
+                        destinatarioNome: nomeAluno,
+                        remetenteNome: autorDaTarefa,
                         mensagem: `agendou um novo exercício: "${tituloTarefa}"`,
-                        origem: 'tarefa', origemId: novoEvento.id, destinoNome: destinoNomeTarefa, lida: false, data: new Date().toISOString()
+                        origem: 'tarefa',
+                        origemId: novoEvento.id,
+                        destinoNome: destinoNomeTarefa,
+                        lida: false,
+                        data: new Date().toISOString()
                     };
                 }).filter(n => n.destinatarioNome);
 
                 if (notificacoesArray.length > 0) {
                     await db.collection('workspace_notificacoes').insertMany(notificacoesArray);
                     if (global.workspaceStream) {
-                        global.workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: nomesDestinatarios, escolaId: escola });
+                        global.workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: nomesDestinatarios, escolaId });
                     }
                 }
             }
@@ -1513,11 +1525,12 @@ router.post('/eventos', verificarToken, async (req, res) => {
     } catch (error) { res.status(500).json({ error: 'Erro ao registar a atividade no servidor.' }); }
 });
 
-router.put('/eventos/:id', verificarToken, async (req, res) => {
+router.put('/eventos/:id', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const eventoId = req.params.id;
-        const eventoOriginal = await database.collection('eventos').findOne({ id: eventoId });
+        const eventoOriginal = await database.collection('eventos').findOne({ id: eventoId, escolaId });
         if (!eventoOriginal) return res.status(404).json({ error: 'Atividade não encontrada.' });
 
         const updateFields = {};
@@ -1528,24 +1541,22 @@ router.put('/eventos/:id', verificarToken, async (req, res) => {
         if (req.body.descricao !== undefined) updateFields.descricao = req.body.descricao;
         if (req.body.anexoUrl !== undefined) updateFields.anexoUrl = req.body.anexoUrl;
 
-        await database.collection('eventos').updateOne({ id: eventoId }, { $set: updateFields });
+        await database.collection('eventos').updateOne({ id: eventoId, escolaId }, { $set: updateFields });
 
         try {
-            const entregasAnteriores = await database.collection('workspace_entregas').find({ eventoId: eventoId }).toArray();
+            const entregasAnteriores = await database.collection('workspace_entregas').find({ eventoId, escolaId }).toArray();
             const alunosQueEntregaramIds = entregasAnteriores.map(e => String(e.alunoId));
             const alunosQueEntregaramNomes = entregasAnteriores.map(e => e.alunoNome);
 
             if (entregasAnteriores.length > 0) {
-                await database.collection('workspace_entregas').deleteMany({ eventoId: eventoId });
+                await database.collection('workspace_entregas').deleteMany({ eventoId, escolaId });
             }
 
-            const escolaId = eventoOriginal.escolaId || 'DEFAULT';
-            const autorDaTarefa = eventoOriginal.autorNome || 'Professor';
+            const autorDaTarefa = eventoOriginal.autorNome || req.usuarioNome || 'Professor';
             const tituloNovo = req.body.titulo || eventoOriginal.titulo || 'Exercício Atualizado';
             const turmaAlvo = req.body.turma || eventoOriginal.turma || 'global';
-            
-            const todosAlunosBrutos = await database.collection('alunos').find({ escolaId: escolaId }).toArray();
-            const todosAlunos = todosAlunosBrutos.filter(ehAlunoAtivo);
+
+            const todosAlunos = (await database.collection('alunos').find({ escolaId }).toArray()).filter(ehAlunoAtivo);
             const alunosDaTurma = todosAlunos.filter(a => {
                 if (turmaAlvo === 'global') return true;
                 const minhasTurmas = Array.isArray(a.turmas) ? a.turmas : [a.turmas, a.turma, a.turmaId];
@@ -1554,27 +1565,32 @@ router.put('/eventos/:id', verificarToken, async (req, res) => {
 
             const notificacoesArray = [];
             const destinatariosGeral = [];
-
             alunosDaTurma.forEach(aluno => {
                 const nomeAluno = aluno.nome || aluno.login;
                 if (!nomeAluno) return;
                 destinatariosGeral.push(nomeAluno);
-
                 const jaTinhaEntregue = alunosQueEntregaramIds.includes(String(aluno.id)) || alunosQueEntregaramNomes.includes(nomeAluno);
-                let mensagemAviso = jaTinhaEntregue 
-                    ? `fez modificações estruturais no exercício <strong>"${tituloNovo}"</strong>. <span style="color:#e74c3c;">A sua entrega anterior foi anulada. Por favor, leia as novas instruções e refaça a atividade.</span>` 
+                const mensagemAviso = jaTinhaEntregue
+                    ? `fez modificações estruturais no exercício <strong>"${tituloNovo}"</strong>. <span style="color:#e74c3c;">A sua entrega anterior foi anulada. Por favor, leia as novas instruções e refaça a atividade.</span>`
                     : `atualizou as instruções e regras do exercício <strong>"${tituloNovo}"</strong>. Confirme as novidades antes de enviar!`;
 
                 notificacoesArray.push({
-                    id: 'notif_upd_' + Date.now() + Math.random().toString(36).substring(7),
-                    escolaId: escolaId, destinatarioNome: nomeAluno, remetenteNome: autorDaTarefa,
-                    mensagem: mensagemAviso, origem: 'tarefa', origemId: eventoId, destinoNome: req.body.turmaNome || eventoOriginal.turmaNome || 'Geral', lida: false, data: new Date().toISOString()
+                    id: 'notif_upd_' + crypto.randomUUID(),
+                    escolaId,
+                    destinatarioNome: nomeAluno,
+                    remetenteNome: autorDaTarefa,
+                    mensagem: mensagemAviso,
+                    origem: 'tarefa',
+                    origemId: eventoId,
+                    destinoNome: req.body.turmaNome || eventoOriginal.turmaNome || 'Geral',
+                    lida: false,
+                    data: new Date().toISOString()
                 });
             });
 
             if (notificacoesArray.length > 0) {
                 await database.collection('workspace_notificacoes').insertMany(notificacoesArray);
-                if (global.workspaceStream) global.workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: destinatariosGeral, escolaId: escolaId });
+                if (global.workspaceStream) global.workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: destinatariosGeral, escolaId });
             }
         } catch (erroLogica) {}
 
@@ -1582,26 +1598,32 @@ router.put('/eventos/:id', verificarToken, async (req, res) => {
     } catch (error) { res.status(500).json({ error: 'Erro ao processar edição da atividade.' }); }
 });
 
-router.delete('/eventos/:id', verificarToken, async (req, res) => {
+router.delete('/eventos/:id', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('eventos').deleteOne({ id: req.params.id });
-        await database.collection('workspace_entregas').deleteMany({ eventoId: req.params.id });
+        const escolaId = obterEscolaWS(req);
+        await database.collection('eventos').deleteOne({ id: req.params.id, escolaId });
+        await database.collection('workspace_entregas').deleteMany({ eventoId: req.params.id, escolaId });
         res.status(200).json({ success: true });
     } catch (error) { res.status(500).json({ error: 'Erro ao apagar o exercício.' }); }
 });
 
 // ============================================================================
-// 🧹 ROTAS DE DESTRUIÇÃO E REATIVAÇÃO (DELETE GERAIS)
+// 🧹 ROTAS DE DESTRUIÇÃO E REATIVAÇÃO (RBAC + ESCOLA)
 // ============================================================================
-router.delete('/chat/:turmaId/mensagens/massa', verificarToken, async (req, res) => {
+router.delete('/chat/:turmaId/mensagens/massa', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        const { ids } = req.body; 
-        if (!ids || !Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'Nenhuma mensagem selecionada.' });
+        const escolaId = obterEscolaWS(req);
+        const { ids } = req.body || {};
+        if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'Nenhuma mensagem selecionada.' });
 
-        await database.collection('workspace_chats').deleteMany({ id: { $in: ids }, turmaId: req.params.turmaId });
-        workspaceStream.emit('evento_realtime', { type: 'MSG_APAGADA_MASSA', turmaId: req.params.turmaId, mensagensIds: ids, escolaId: 'DEFAULT' });
+        await database.collection('workspace_chats').deleteMany({
+            id: { $in: ids },
+            turmaId: req.params.turmaId,
+            $or: [{ escolaId }, { escolaId: { $exists: false } }]
+        });
+        workspaceStream.emit('evento_realtime', { type: 'MSG_APAGADA_MASSA', turmaId: req.params.turmaId, mensagensIds: ids, escolaId });
         res.status(200).json({ success: true, message: "Mensagens apagadas com sucesso!" });
     } catch (error) { res.status(500).json({ error: 'Erro interno.' }); }
 });
@@ -1609,35 +1631,384 @@ router.delete('/chat/:turmaId/mensagens/massa', verificarToken, async (req, res)
 router.delete('/chat/:turmaId/mensagem/:mensagemId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_chats').deleteOne({ id: req.params.mensagemId, turmaId: req.params.turmaId });
-        workspaceStream.emit('evento_realtime', { type: 'MSG_APAGADA', turmaId: req.params.turmaId, mensagemId: req.params.mensagemId, escolaId: 'DEFAULT' });
+        const escolaId = obterEscolaWS(req);
+        const msg = await database.collection('workspace_chats').findOne({
+            id: req.params.mensagemId,
+            turmaId: req.params.turmaId,
+            $or: [{ escolaId }, { escolaId: { $exists: false } }]
+        });
+        if (!msg) return res.status(404).json({ error: 'Mensagem não encontrada.' });
+
+        const ehAutor = (msg.autorId && String(msg.autorId) === String(req.userId)) ||
+            (req.usuarioNome && String(msg.autorNome || '').trim().toLowerCase() === String(req.usuarioNome).trim().toLowerCase());
+        if (!ehEquipeWS(req) && !ehAutor) return res.status(403).json({ error: 'Sem permissão.' });
+
+        await database.collection('workspace_chats').deleteOne({ _id: msg._id });
+        workspaceStream.emit('evento_realtime', { type: 'MSG_APAGADA', turmaId: req.params.turmaId, mensagemId: req.params.mensagemId, escolaId });
         res.status(200).json({ success: true, message: "Mensagem apagada com sucesso!" });
     } catch (error) { res.status(500).json({ error: 'Erro ao apagar a mensagem do chat.' }); }
 });
 
-router.delete('/chat/:turmaId/limpar', verificarToken, async (req, res) => {
+router.delete('/chat/:turmaId/limpar', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_chats').deleteMany({ turmaId: req.params.turmaId });
-        workspaceStream.emit('evento_realtime', { type: 'SALA_UPDATE', turmaId: req.params.turmaId, escolaId: 'DEFAULT' });
+        const escolaId = obterEscolaWS(req);
+        const turmaId = String(req.params.turmaId || '').trim();
+        const filtroLimpar = ['global', 'geral'].includes(turmaId.toLowerCase())
+            ? { turmaId, escolaId }
+            : { turmaId, $or: [{ escolaId }, { escolaId: { $exists: false } }] };
+
+        await database.collection('workspace_chats').deleteMany(filtroLimpar);
+        workspaceStream.emit('evento_realtime', { type: 'SALA_UPDATE', turmaId, escolaId });
         res.status(200).json({ success: true, message: "Chat limpo com sucesso!" });
     } catch (error) { res.status(500).json({ error: 'Erro ao limpar o chat.' }); }
 });
 
-router.delete('/entregas/:entregaId', verificarToken, async (req, res) => {
+router.delete('/entregas/:entregaId', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_entregas').deleteOne({ id: req.params.entregaId });
+        await database.collection('workspace_entregas').deleteOne({ id: req.params.entregaId, escolaId: obterEscolaWS(req) });
         res.status(200).json({ success: true, message: "Acesso reativado!" });
     } catch (error) { res.status(500).json({ error: 'Erro ao reativar aluno.' }); }
 });
 
-router.delete('/avaliacoes/:id/entregas', verificarToken, async (req, res) => {
+router.delete('/avaliacoes/:id/entregas', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const database = await connectDB();
-        await database.collection('workspace_entregas').deleteMany({ avaliacaoId: req.params.id });
+        await database.collection('workspace_entregas').deleteMany({ avaliacaoId: req.params.id, escolaId: obterEscolaWS(req) });
         res.status(200).json({ success: true, message: "Sala reativada para todos!" });
     } catch (error) { res.status(500).json({ error: 'Erro ao limpar presenças.' }); }
+});
+
+// ============================================================================
+// 🧰 BAÚ DAS MEMÓRIAS (SEMPRE VINCULADO AO PRÓPRIO req.userId)
+// ============================================================================
+router.get('/bau/notas', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        const notas = await database.collection('workspace_bau_notas')
+            .find({ usuarioId: String(req.userId) })
+            .sort({ dataAtualizacao: -1 })
+            .toArray();
+        res.status(200).json({ dados: notas });
+    } catch (error) { res.status(500).json({ error: 'Erro ao carregar notas.' }); }
+});
+
+router.post('/bau/notas', verificarToken, async (req, res) => {
+    try {
+        const { titulo, texto } = req.body || {};
+        const database = await connectDB();
+        const novaNota = {
+            id: crypto.randomUUID(),
+            escolaId: obterEscolaWS(req),
+            usuarioId: String(req.userId),
+            titulo: titulo || 'Nota sem título',
+            texto: texto || '',
+            dataCriacao: new Date().toISOString(),
+            dataAtualizacao: new Date().toISOString()
+        };
+        await database.collection('workspace_bau_notas').insertOne(novaNota);
+        res.status(201).json({ success: true, nota: novaNota });
+    } catch (error) { res.status(500).json({ error: 'Erro ao criar nota.' }); }
+});
+
+router.put('/bau/notas/:id', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        await database.collection('workspace_bau_notas').updateOne(
+            { id: req.params.id, usuarioId: String(req.userId) },
+            { $set: { titulo: req.body.titulo, texto: req.body.texto, dataAtualizacao: new Date().toISOString() } }
+        );
+        res.status(200).json({ success: true });
+    } catch (error) { res.status(500).json({ error: 'Erro ao atualizar nota.' }); }
+});
+
+router.delete('/bau/notas/:id', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        await database.collection('workspace_bau_notas').deleteOne({ id: req.params.id, usuarioId: String(req.userId) });
+        res.status(200).json({ success: true });
+    } catch (error) { res.status(500).json({ error: 'Erro ao apagar nota.' }); }
+});
+
+router.get('/bau/alarmes', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        const alarmes = await database.collection('workspace_bau_alarmes')
+            .find({ usuarioId: String(req.userId) })
+            .sort({ tempoDisparo: 1 })
+            .toArray();
+        res.status(200).json({ dados: alarmes });
+    } catch (error) { res.status(500).json({ error: 'Erro ao carregar alarmes.' }); }
+});
+
+router.post('/bau/alarmes', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        const novoAlarme = {
+            id: crypto.randomUUID(),
+            escolaId: obterEscolaWS(req),
+            usuarioId: String(req.userId),
+            mensagem: req.body.mensagem,
+            tempoDisparo: req.body.tempoDisparo,
+            criadoEm: new Date().toISOString()
+        };
+        await database.collection('workspace_bau_alarmes').insertOne(novoAlarme);
+        res.status(201).json({ success: true, id: novoAlarme.id });
+    } catch (error) { res.status(500).json({ error: 'Erro ao criar alarme.' }); }
+});
+
+router.put('/bau/alarmes/:id/disparado', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        await database.collection('workspace_bau_alarmes').updateOne(
+            { id: req.params.id, usuarioId: String(req.userId) },
+            { $set: { disparado: true } }
+        );
+        res.status(200).json({ success: true });
+    } catch (error) { res.status(500).json({ error: 'Erro ao atualizar alarme.' }); }
+});
+
+router.delete('/bau/alarmes/:id', verificarToken, async (req, res) => {
+    try {
+        const database = await connectDB();
+        await database.collection('workspace_bau_alarmes').deleteOne({ id: req.params.id, usuarioId: String(req.userId) });
+        res.status(200).json({ success: true });
+    } catch (error) { res.status(500).json({ error: 'Erro ao apagar alarme.' }); }
+});
+
+// MATERIAIS (GESTÃO RESTRITA À EQUIPE + ISOLAMENTO POR ESCOLA)
+router.post('/materiais', verificarToken, exigirEquipeWS, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const escolaId = obterEscolaWS(req);
+        const novoMaterial = { ...req.body, id: req.body.id || crypto.randomUUID(), escolaId };
+        await db.collection('workspace_materiais').insertOne(novoMaterial);
+
+        try {
+            const destino = novoMaterial.destino || 'global';
+            const autor = novoMaterial.autorNome || req.usuarioNome || 'Professor';
+            const tituloMat = novoMaterial.titulo || 'Novo Material';
+
+            const alunos = (await db.collection('alunos').find({ escolaId }).toArray()).filter(ehAlunoAtivo);
+            const alunosAlvo = (destino === 'global' || (Array.isArray(destino) && destino.includes('global')))
+                ? alunos
+                : alunos.filter(a => {
+                    const minhasTurmas = Array.isArray(a.turmas) ? a.turmas : [a.turmas, a.turma, a.turmaId];
+                    if (Array.isArray(destino)) return minhasTurmas.some(t => destino.includes(String(t)) || (Array.isArray(novoMaterial.destinoNome) && novoMaterial.destinoNome.includes(String(t))));
+                    return minhasTurmas.some(t => String(t).toLowerCase() === String(destino).toLowerCase() || String(t).toLowerCase() === String(novoMaterial.destinoNome).toLowerCase());
+                });
+
+            if (alunosAlvo.length > 0) {
+                const nomesDestinatarios = [];
+                const nomeDestinoAmigavel = Array.isArray(novoMaterial.destinoNome) ? novoMaterial.destinoNome.join(', ') : (novoMaterial.destinoNome || 'Geral');
+                const notificacoesArray = alunosAlvo.map(aluno => {
+                    const nomeAluno = aluno.nome || aluno.login;
+                    if (nomeAluno) nomesDestinatarios.push(nomeAluno);
+                    return {
+                        id: crypto.randomUUID(),
+                        escolaId,
+                        destinatarioNome: nomeAluno,
+                        remetenteNome: autor,
+                        mensagem: `compartilhou um novo material: "${tituloMat}"`,
+                        origem: 'material',
+                        origemId: novoMaterial.id,
+                        destinoNome: nomeDestinoAmigavel,
+                        lida: false,
+                        data: new Date().toISOString()
+                    };
+                }).filter(n => n.destinatarioNome);
+
+                if (notificacoesArray.length > 0) {
+                    await db.collection('workspace_notificacoes').insertMany(notificacoesArray);
+                    workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: nomesDestinatarios, escolaId });
+                }
+            }
+        } catch (erroNotificacao) {}
+
+        res.status(201).json({ success: true, material: novoMaterial });
+    } catch (error) { res.status(500).json({ success: false, error: 'Erro ao registar o material.' }); }
+});
+
+router.get('/materiais', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const escolaId = obterEscolaWS(req);
+        let filtro = { escolaId };
+
+        if (!ehEquipeWS(req) || (req.query.alunoRefId && req.query.alunoRefId !== 'undefined')) {
+            let alunoRefId = req.query.alunoRefId;
+            if (!ehEquipeWS(req)) {
+                const conta = await db.collection('usuarios').findOne({ id: String(req.userId), escolaId }, { projection: { alunoRefId: 1 } });
+                alunoRefId = conta?.alunoRefId || req.userId;
+            }
+            if (alunoRefId && alunoRefId !== 'undefined') {
+                const aluno = await db.collection('alunos').findOne({ id: String(alunoRefId), escolaId });
+                if (aluno) {
+                    let minhasTurmas = Array.isArray(aluno.turmas) ? [...aluno.turmas] : [];
+                    if (aluno.turma) minhasTurmas.push(aluno.turma);
+                    if (aluno.turmaId) minhasTurmas.push(aluno.turmaId);
+                    minhasTurmas = minhasTurmas.filter(Boolean);
+
+                    if (minhasTurmas.length > 0) {
+                        filtro = {
+                            escolaId,
+                            $or: [
+                                { destino: 'global' },
+                                { destino: { $in: ['global', ...minhasTurmas] } },
+                                { destinoNome: { $in: ['Todas as Turmas', 'Global', ...minhasTurmas] } }
+                            ]
+                        };
+                    }
+                }
+            }
+        }
+
+        const materiais = await db.collection('workspace_materiais').find(filtro).sort({ dataCriacao: -1 }).toArray();
+        res.status(200).json({ success: true, materiais });
+    } catch (error) { res.status(500).json({ success: false }); }
+});
+
+router.delete('/materiais/:id', verificarToken, exigirEquipeWS, async (req, res) => {
+    try {
+        const db = await connectDB();
+        await db.collection('workspace_materiais').deleteOne({ id: req.params.id, escolaId: obterEscolaWS(req) });
+        res.status(200).json({ success: true });
+    } catch (error) { res.status(500).json({ success: false }); }
+});
+
+router.put('/materiais/:id', verificarToken, exigirEquipeWS, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const escolaId = obterEscolaWS(req);
+        const materialAtualizado = req.body || {};
+        const materialId = req.params.id;
+
+        const materialAntigo = await db.collection('workspace_materiais').findOne({ id: materialId, escolaId });
+        if (!materialAntigo) return res.status(404).json({ error: 'Material não encontrado.' });
+
+        await db.collection('workspace_materiais').updateOne(
+            { id: materialId, escolaId },
+            {
+                $set: {
+                    titulo: materialAtualizado.titulo,
+                    descricao: materialAtualizado.descricao,
+                    tags: materialAtualizado.tags,
+                    destino: materialAtualizado.destino,
+                    destinoNome: materialAtualizado.destinoNome,
+                    url: materialAtualizado.url,
+                    tipoFicheiro: materialAtualizado.tipoFicheiro,
+                    nomeOriginal: materialAtualizado.nomeOriginal
+                }
+            }
+        );
+
+        try {
+            const destino = materialAtualizado.destino || 'global';
+            const autor = materialAtualizado.autorNome || req.usuarioNome || 'Professor';
+            const tituloMat = materialAtualizado.titulo || 'Material Atualizado';
+
+            const alunos = (await db.collection('alunos').find({ escolaId }).toArray()).filter(ehAlunoAtivo);
+            const alunosAlvo = (destino === 'global' || (Array.isArray(destino) && destino.includes('global')))
+                ? alunos
+                : alunos.filter(a => {
+                    const minhasTurmas = Array.isArray(a.turmas) ? a.turmas : [a.turmas, a.turma, a.turmaId];
+                    if (Array.isArray(destino)) return minhasTurmas.some(t => destino.includes(String(t)) || (Array.isArray(materialAtualizado.destinoNome) && materialAtualizado.destinoNome.includes(String(t))));
+                    return minhasTurmas.some(t => String(t).toLowerCase() === String(destino).toLowerCase() || String(t).toLowerCase() === String(materialAtualizado.destinoNome).toLowerCase());
+                });
+
+            if (alunosAlvo.length > 0) {
+                const nomesDestinatarios = [];
+                const nomeDestinoAmigavel = Array.isArray(materialAtualizado.destinoNome) ? materialAtualizado.destinoNome.join(', ') : (materialAtualizado.destinoNome || 'Geral');
+                const notificacoesArray = alunosAlvo.map(aluno => {
+                    const nomeAluno = aluno.nome || aluno.login;
+                    if (nomeAluno) nomesDestinatarios.push(nomeAluno);
+                    return {
+                        id: crypto.randomUUID(),
+                        escolaId,
+                        destinatarioNome: nomeAluno,
+                        remetenteNome: autor,
+                        mensagem: `atualizou o material: "${tituloMat}"`,
+                        origem: 'material',
+                        origemId: materialId,
+                        destinoNome: nomeDestinoAmigavel,
+                        lida: false,
+                        data: new Date().toISOString()
+                    };
+                }).filter(n => n.destinatarioNome);
+
+                if (notificacoesArray.length > 0) {
+                    await db.collection('workspace_notificacoes').insertMany(notificacoesArray);
+                    workspaceStream.emit('evento_realtime', { type: 'NOVA_NOTIFICACAO', destinatarios: nomesDestinatarios, escolaId });
+                }
+            }
+        } catch (eNoti) {}
+
+        workspaceStream.emit('evento_realtime', { type: 'MATERIAL_UPDATE', escolaId });
+        res.status(200).json({ success: true });
+    } catch (error) { res.status(500).json({ success: false, error: 'Erro ao atualizar.' }); }
+});
+
+// ============================================================================
+// 📡 ROTA DE MONITORAMENTO EM TEMPO REAL (ISOLADA POR ESCOLA E JWT)
+// ============================================================================
+router.get('/monitoramento/status', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const escolaId = obterEscolaWS(req);
+
+        const [alunosTodos, usuarios] = await Promise.all([
+            db.collection('alunos').find({ escolaId }).toArray(),
+            db.collection('usuarios').find({ escolaId }).toArray()
+        ]);
+        const alunos = alunosTodos.filter(ehAlunoAtivo);
+
+        const agora = Date.now();
+        const JANELA_ONLINE = 35 * 1000;
+        const relatorioFinal = [];
+
+        alunos.forEach(aluno => {
+            if (!aluno.id) return;
+            const contaUser = usuarios.find(u => u.alunoRefId && String(u.alunoRefId) === String(aluno.id));
+            const ultimoAcessoStr = contaUser?.ultimoAcesso || null;
+            const ultimaData = ultimoAcessoStr ? new Date(ultimoAcessoStr).getTime() : NaN;
+            const isOnline = !isNaN(ultimaData) && (agora - ultimaData) <= JANELA_ONLINE;
+            relatorioFinal.push({ id: aluno.id, nome: aluno.nome || contaUser?.login || 'Aluno', isOnline, ultimoAcesso: ultimoAcessoStr });
+        });
+
+        usuarios.forEach(user => {
+            if (user.tipo === 'Aluno' || !user.id) return;
+            const ultimoAcessoStr = user.ultimoAcesso || null;
+            const ultimaData = ultimoAcessoStr ? new Date(ultimoAcessoStr).getTime() : NaN;
+            const isOnline = !isNaN(ultimaData) && (agora - ultimaData) <= JANELA_ONLINE;
+            relatorioFinal.push({ id: user.id, nome: user.nome || user.login || 'Equipa', isOnline, ultimoAcesso: ultimoAcessoStr });
+        });
+
+        res.status(200).json(relatorioFinal);
+    } catch (error) { res.status(500).json({ error: 'Erro no radar.' }); }
+});
+
+router.post('/monitoramento/ping', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        await db.collection('usuarios').updateOne(
+            { id: String(req.userId), escolaId: obterEscolaWS(req) },
+            { $set: { ultimoAcesso: new Date().toISOString() } }
+        );
+        res.status(200).json({ success: true });
+    } catch (e) { res.status(500).json({ error: 'Erro no ping.' }); }
+});
+
+router.post('/monitoramento/offline', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const tempoExpirado = new Date(Date.now() - 60000).toISOString();
+        await db.collection('usuarios').updateOne(
+            { id: String(req.userId), escolaId: obterEscolaWS(req) },
+            { $set: { ultimoAcesso: tempoExpirado } }
+        );
+        res.status(200).json({ success: true });
+    } catch (e) { res.status(200).json({ success: true }); }
 });
 
 // ============================================================================
@@ -1949,24 +2320,26 @@ router.post('/monitoramento/offline', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 🏴‍☠️ BAÚ DO INGLÊS E IA (Ptt Cursos)
+// 🏴‍☠️ BAÚ DO INGLÊS E IA (ISOLADO POR ESCOLA + RBAC REAL)
 // ============================================================================
 router.post('/ingles/xp', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const { userId, escolaId, nome, coins, cofre, streak, streakFreeze, srs, itensConcluidos, itensComprados, mascoteAtivo, tituloAtivo } = req.body || {};
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
+        const { nome, coins, cofre, streak, streakFreeze, srs, itensConcluidos, itensComprados, mascoteAtivo, tituloAtivo } = req.body || {};
         if (!userId) return res.status(400).json({ error: 'userId obrigatório' });
 
         let nomeReal = (nome && nome !== 'Aluno') ? String(nome).trim() : null;
         if (!nomeReal) {
-            const contaUser = await db.collection('usuarios').findOne({ id: String(userId) });
+            const contaUser = await db.collection('usuarios').findOne({ id: userId, escolaId });
             if (contaUser && (contaUser.nome || contaUser.login)) {
                 nomeReal = String(contaUser.nome || contaUser.login).trim();
             }
         }
 
         const camposUpdate = {
-            escolaId: escolaId || 'DEFAULT',
+            escolaId,
             nome: nomeReal || 'Aluno',
             coins: coins || { bronze: 0, prata: 0, ouro: 0 },
             streak: parseInt(streak, 10) || 1,
@@ -1982,7 +2355,7 @@ router.post('/ingles/xp', verificarToken, async (req, res) => {
         if (tituloAtivo !== undefined) camposUpdate.tituloAtivo = tituloAtivo;
 
         await db.collection('workspace_ingles_stats').updateOne(
-            { userId: String(userId) },
+            { userId },
             { $set: camposUpdate },
             { upsert: true }
         );
@@ -1996,68 +2369,60 @@ router.post('/ingles/xp', verificarToken, async (req, res) => {
 router.get('/ingles/ranking', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const escolaId = req.query.escolaId || 'DEFAULT';
-        
-        const ranking = await db.collection('workspace_ingles_stats')
-            .find({ escolaId: escolaId, "coins.bronze": { $gt: 0 } })
-            .sort({ "coins.bronze": -1 })
-            .limit(50)
-            .toArray();
-        
-        const alunos = await db.collection('alunos').find({}).toArray();
-        const usuarios = await db.collection('usuarios').find({}).toArray();
-        
+        const escolaId = obterEscolaWS(req);
+
+        const [ranking, alunos, usuarios] = await Promise.all([
+            db.collection('workspace_ingles_stats').find({ escolaId, "coins.bronze": { $gt: 0 } }).sort({ "coins.bronze": -1 }).limit(50).toArray(),
+            db.collection('alunos').find({ escolaId }).toArray(),
+            db.collection('usuarios').find({ escolaId }).toArray()
+        ]);
+
         const mapaAvatars = {};
         const mapaNomes = {};
 
-        alunos.forEach(a => { 
+        alunos.forEach(a => {
             if (a.id && a.nome) mapaNomes[String(a.id)] = a.nome.trim();
             if (a.avatar) {
-                if (a.id) mapaAvatars[String(a.id)] = a.avatar; 
-                if (a.nome) mapaAvatars[a.nome.trim()] = a.avatar; 
+                if (a.id) mapaAvatars[String(a.id)] = a.avatar;
+                if (a.nome) mapaAvatars[a.nome.trim()] = a.avatar;
             }
         });
 
-        // A coleção 'usuarios' sobrescreve com prioridade total para usar o Nome Escolhido pelo aluno no WorkSpace!
-        usuarios.forEach(u => { 
+        usuarios.forEach(u => {
             const fichaAluno = alunos.find(a => u.alunoRefId && String(a.id) === String(u.alunoRefId));
             const nomeU = (u.nome || (fichaAluno && fichaAluno.nome) || u.login || '').trim();
             const fotoU = u.avatar || (fichaAluno && fichaAluno.avatar) || null;
-
             if (u.id && nomeU) mapaNomes[String(u.id)] = nomeU;
             if (u.alunoRefId && nomeU) mapaNomes[String(u.alunoRefId)] = nomeU;
-
             if (fotoU) {
-                if (u.id) mapaAvatars[String(u.id)] = fotoU; 
+                if (u.id) mapaAvatars[String(u.id)] = fotoU;
                 if (u.alunoRefId) mapaAvatars[String(u.alunoRefId)] = fotoU;
-                if (nomeU) mapaAvatars[nomeU] = fotoU; 
-                if (u.login) mapaAvatars[u.login.trim()] = fotoU; 
+                if (nomeU) mapaAvatars[nomeU] = fotoU;
+                if (u.login) mapaAvatars[u.login.trim()] = fotoU;
             }
         });
 
         const comLiga = ranking.map((r, i) => {
-            // Prioriza sempre o nome atualizado de 'usuarios' mapeado pelo userId!
             const nomeExibicao = mapaNomes[String(r.userId)] || r.nome || 'Aluno';
-
             const totalBronze = Math.max(r.coins?.bronze || 0, r.coins?.maiorSaldo || 0);
             let ligaCalculada = 'bronze';
             if (totalBronze >= 500000000) ligaCalculada = 'diamante';
             else if (totalBronze >= 1000000 || i === 0) ligaCalculada = 'ouro';
             else if (totalBronze >= 100000 || (i >= 1 && i < 3)) ligaCalculada = 'prata';
 
-            return { 
-                userId: r.userId, 
-                nome: nomeExibicao, 
+            return {
+                userId: r.userId,
+                nome: nomeExibicao,
                 avatar: mapaAvatars[String(r.userId)] || mapaAvatars[nomeExibicao.trim()] || null,
-                coins: r.coins || { bronze: 0, prata: 0, ouro: 0 }, 
-                streak: r.streak || 1, 
+                coins: r.coins || { bronze: 0, prata: 0, ouro: 0 },
+                streak: r.streak || 1,
                 mascoteAtivo: r.mascoteAtivo || '',
                 tituloAtivo: r.tituloAtivo || '',
-                posicao: i + 1, 
-                liga: ligaCalculada 
+                posicao: i + 1,
+                liga: ligaCalculada
             };
         });
-        
+
         res.json({ success: true, ranking: comLiga });
     } catch (e) { res.status(500).json({ error: 'Erro ranking' }); }
 });
@@ -2065,44 +2430,48 @@ router.get('/ingles/ranking', verificarToken, async (req, res) => {
 router.get('/ingles/dados', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const escolaId = req.query.escolaId || 'DEFAULT';
-        const userId = req.query.userId || null;
+        const escolaId = obterEscolaWS(req);
+        const userId = String(req.userId || '').trim();
 
-        // 🚀 Busca todos os documentos candidatos da escola e escolhe o mais recente que possua conteúdo na Biblioteca
         const docsCandidatos = await db.collection('workspace_ingles_data')
             .find({ escolaId: { $in: [escolaId, 'DEFAULT'] } })
             .sort({ ultimaAtualizacao: -1 })
             .toArray();
 
-        let d = docsCandidatos.find(doc =>
+        const d = docsCandidatos.find(doc =>
+            doc.escolaId === escolaId && (
+                (Array.isArray(doc.words) && doc.words.length > 0) ||
+                (Array.isArray(doc.phrases) && doc.phrases.length > 0) ||
+                (Array.isArray(doc.quizzes) && doc.quizzes.length > 0)
+            )
+        ) || docsCandidatos.find(doc =>
             (Array.isArray(doc.words) && doc.words.length > 0) ||
             (Array.isArray(doc.phrases) && doc.phrases.length > 0) ||
             (Array.isArray(doc.quizzes) && doc.quizzes.length > 0)
         ) || docsCandidatos[0] || {};
 
-        let statsAluno = null;
-        if (userId) {
-            statsAluno = await db.collection('workspace_ingles_stats').findOne({ userId: String(userId) });
-        }
+        const statsAluno = userId
+            ? await db.collection('workspace_ingles_stats').findOne({ userId })
+            : null;
 
-        res.json({ 
-            success: true, 
-            dados: { 
-                ultimaAtualizacao: d.ultimaAtualizacao, 
-                words: d.words || [], 
-                phrases: d.phrases || [], 
-                quizzes: d.quizzes || [], 
-                pictures: d.pictures || [], 
-                wordPickers: d.wordPickers || [], 
-                minimalPairs: d.minimalPairs || [], 
-                debates: d.debates || [], 
-                roleplays: d.roleplays || [], 
-                questions: d.questions || [], 
+        res.json({
+            success: true,
+            dados: {
+                ultimaAtualizacao: d.ultimaAtualizacao,
+                words: d.words || [],
+                phrases: d.phrases || [],
+                quizzes: d.quizzes || [],
+                pictures: d.pictures || [],
+                wordPickers: d.wordPickers || [],
+                minimalPairs: d.minimalPairs || [],
+                debates: d.debates || [],
+                roleplays: d.roleplays || [],
+                questions: d.questions || [],
                 answerStatements: d.answerStatements || [],
                 recompensasProf: d.recompensasProf || [],
-                submissions: d.submissions || [], 
-                pool: d.pool || [], 
-                errosRetidos: d.errosRetidos || [], 
+                submissions: d.submissions || [],
+                pool: d.pool || [],
+                errosRetidos: d.errosRetidos || [],
                 srs: (statsAluno && statsAluno.srs) ? statsAluno.srs : (d.srs || {}),
                 statsAluno: statsAluno ? {
                     coins: statsAluno.coins,
@@ -2115,7 +2484,7 @@ router.get('/ingles/dados', verificarToken, async (req, res) => {
                     ultimaAtividade: statsAluno.ultimaAtividade,
                     itensConcluidos: statsAluno.itensConcluidos || []
                 } : null
-            } 
+            }
         });
     } catch (e) { res.status(500).json({ error: 'Erro ler dados' }); }
 });
@@ -2123,11 +2492,11 @@ router.get('/ingles/dados', verificarToken, async (req, res) => {
 router.put('/ingles/dados', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const { escolaId, modoAluno, ...campos } = req.body;
-        const escolaAlvo = escolaId || 'DEFAULT';
+        const { escolaId: _ignorarEsc, modoAluno: _ignorarModo, ...campos } = req.body || {};
+        const escolaAlvo = obterEscolaWS(req);
 
-        // 🛡️ BLINDAGEM: Se vier de um aluno (modoAluno: true), atualiza apenas envios/resgates e erros retidos
-        if (modoAluno) {
+        // 🛡️ RBAC REAL: Se for Aluno no JWT, só pode gravar submissions e errosRetidos (ignora modoAluno do cliente)
+        if (!ehEquipeWS(req)) {
             const updateAluno = {};
             if (Array.isArray(campos.submissions)) updateAluno.submissions = campos.submissions;
             if (Array.isArray(campos.errosRetidos)) updateAluno.errosRetidos = campos.errosRetidos;
@@ -2141,7 +2510,6 @@ router.put('/ingles/dados', verificarToken, async (req, res) => {
             return res.json({ success: true });
         }
 
-        // 🛡️ BLINDAGEM DO PROFESSOR: Não permite sobrescrever um array existente no banco por um array vazio acidental
         const docAtual = await db.collection('workspace_ingles_data').findOne({ escolaId: escolaAlvo }) || {};
         const update = { ultimaAtualizacao: new Date().toISOString() };
         const permitidos = ['words','phrases','quizzes','pictures','submissions','pool','errosRetidos','srs','wordPickers','minimalPairs','debates','roleplays','questions','answerStatements','recompensasProf'];
@@ -2151,7 +2519,6 @@ router.put('/ingles/dados', verificarToken, async (req, res) => {
             if (permitidos.includes(k)) {
                 const novoValor = campos[k];
                 const valorAntigo = docAtual[k];
-                // Se for uma coleção de jogo que veio vazia [] mas no banco já tinha itens, preserva os itens do banco
                 if (colecoesJogos.includes(k) && Array.isArray(novoValor) && novoValor.length === 0 && Array.isArray(valorAntigo) && valorAntigo.length > 0) {
                     update[k] = valorAntigo;
                 } else {
@@ -2159,18 +2526,11 @@ router.put('/ingles/dados', verificarToken, async (req, res) => {
                 }
             }
         });
-        
-        await db.collection('workspace_ingles_data').updateOne(
-            { escolaId: escolaAlvo }, 
-            { $set: update }, 
-            { upsert: true }
-        );
+
+        await db.collection('workspace_ingles_data').updateOne({ escolaId: escolaAlvo }, { $set: update }, { upsert: true });
 
         if (global.workspaceStream) {
-            global.workspaceStream.emit('evento_realtime', {
-                type: 'BAU_INGLES_UPDATE',
-                escolaId: escolaAlvo
-            });
+            global.workspaceStream.emit('evento_realtime', { type: 'BAU_INGLES_UPDATE', escolaId: escolaAlvo });
         }
 
         res.json({ success: true });
@@ -2179,13 +2539,14 @@ router.put('/ingles/dados', verificarToken, async (req, res) => {
 
 router.post('/ingles/debate', verificarToken, async (req, res) => {
     try {
-        const { topico, historico } = req.body;
+        const { topico = 'English', historico } = req.body || {};
+        if (!Array.isArray(historico) || historico.length === 0 || !historico[historico.length - 1]?.text) {
+            return res.status(400).json({ success: false, error: 'Envie pelo menos uma mensagem para debater.' });
+        }
         const ultimaMensagem = historico[historico.length - 1];
-        const textoMinusculo = ultimaMensagem.text.trim().toLowerCase();
+        const textoMinusculo = String(ultimaMensagem.text || '').trim().toLowerCase();
         const totalTurnos = historico.length;
-        const topicoLimpo = topico.replace(/[^a-zA-Z0-9 ]/g, '');
-
-        let respostaGerada = "", dicaGramatical = "";
+        const topicoLimpo = String(topico || 'English').replace(/[^a-zA-Z0-9 ]/g, '');
         await new Promise(resolve => setTimeout(resolve, 1200));
 
         if (/\b(he|she|it)\s+(dont|do)\b/i.test(textoMinusculo)) dicaGramatical = " 🧙‍♂️ Magic Tip: Remember to use 'doesn't' or 'does' with He, She, and It!";
@@ -2231,7 +2592,7 @@ router.post('/ingles/ia-teste/falar', verificarToken, async (req, res) => {
     }
 });
 
-router.post('/ingles/ia-teste/ensinar', verificarToken, async (req, res) => {
+router.post('/ingles/ia-teste/ensinar', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         if (!req.body.frase || !req.body.categoria) return res.status(400).json({ error: 'Faltam dados principais para ensinar a IA.' });
         const resultadoAprendizagem = await PttAIEngine.ensinarNovaFrase(req.body.frase, req.body.categoria, req.body.resposta);
@@ -2239,7 +2600,7 @@ router.post('/ingles/ia-teste/ensinar', verificarToken, async (req, res) => {
     } catch (error) { res.status(500).json({ success: false, error: 'Erro ao treinar o cérebro.' }); }
 });
 
-router.post('/ingles/ia-teste/ensinar-correcao', verificarToken, async (req, res) => {
+router.post('/ingles/ia-teste/ensinar-correcao', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         if (!req.body.erro || !req.body.certo) return res.status(400).json({ error: 'Faltam dados para ensinar a correção.' });
         const resultadoAprendizagem = await PttAIEngine.ensinarCorrecao(req.body.erro, req.body.certo);
@@ -2279,7 +2640,7 @@ router.post('/ingles/ia-teste/groq', verificarToken, async (req, res) => {
 });
 
 // 🧠 GERADOR AUTOMÁTICO DE PACOTES PEDAGÓGICOS COM IA (GROQ) - 100% INÉDITO SEM REPETIÇÕES
-router.post('/ingles/gerar-pacote-ia', verificarToken, async (req, res) => {
+router.post('/ingles/gerar-pacote-ia', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const { tema, nivel, existentes = {} } = req.body || {};
         if (!tema || !String(tema).trim()) {
@@ -2497,10 +2858,9 @@ router.post('/ingles/jogo/avaliar', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 🚀 LOUSA DIGITAL - ROTAS FINAIS v6 (ISOLAMENTO ESTRITO POR TURMA + MODO NINGUÉM)
+// 🚀 LOUSA DIGITAL - v7 (ISOLAMENTO ESTRITO POR ESCOLA + TURMA + RBAC)
 // ============================================================================
-
-async function resolverIdentidadeTurmaLousa(database, turmaInput) {
+async function resolverIdentidadeTurmaLousa(database, turmaInput, escolaId) {
     const chave = String(turmaInput || 'nenhuma').trim();
     if (!chave || chave.toLowerCase() === 'nenhuma') {
         return { idCanonico: 'nenhuma', nomeTurma: 'Ninguém', chavesBusca: ['nenhuma'] };
@@ -2509,13 +2869,13 @@ async function resolverIdentidadeTurmaLousa(database, turmaInput) {
         return { idCanonico: 'global', nomeTurma: 'Público Geral', chavesBusca: ['global', 'Público Geral'] };
     }
     try {
-        const regexNome = new RegExp(`^\\s*${chave.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
+        const regexNome = new RegExp(`^\\s*${escapeRegexWS(chave)}\\s*$`, 'i');
         const criterios = [{ id: chave }, { nome: regexNome }];
         if (/^[0-9a-fA-F]{24}$/.test(chave)) {
             const { ObjectId } = require('mongodb');
             criterios.push({ _id: new ObjectId(chave) });
         }
-        const turmaDoc = await database.collection('turmas').findOne({ $or: criterios });
+        const turmaDoc = await database.collection('turmas').findOne({ escolaId, $or: criterios });
         if (turmaDoc) {
             const idC = String(turmaDoc.id || turmaDoc._id || chave).trim();
             const nomeC = String(turmaDoc.nome || chave).trim();
@@ -2529,50 +2889,42 @@ async function resolverIdentidadeTurmaLousa(database, turmaInput) {
     return { idCanonico: chave, nomeTurma: chave, chavesBusca: [chave] };
 }
 
-router.put('/sala/workspace-lousa/status', verificarToken, async (req, res) => {
+router.put('/sala/workspace-lousa/status', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
-        const { turmaId, ativa, recursos, escolaId, desativarTodas } = req.body;
+        const { turmaId, ativa, recursos, desativarTodas } = req.body || {};
+        const escolaFinal = obterEscolaWS(req);
         const database = await connectDB();
-        const escolaFinal = escolaId || req.query.escolaId || req.body.escolaId || req.usuario?.escolaId || 'DEFAULT';
         const agoraIso = new Date().toISOString();
 
-        // 🚫 Se selecionou "Ninguém" ou pediu desativação geral ao trocar de turma, encerra imediatamente todas as projeções
         if (!turmaId || String(turmaId).toLowerCase() === 'nenhuma' || desativarTodas) {
             await database.collection('workspace_lousa_status').updateMany(
-                {},
+                { escolaId: escolaFinal },
                 { $set: { ativa: false, lousaAtiva: false, recursos: false, lousaRecursos: false, ativadaEm: null, atualizadoEm: agoraIso } }
             );
             if (global.workspaceStream) {
-                const payloadOff = {
+                global.workspaceStream.emit('evento_realtime', {
                     type: 'LOUSA_STATUS_CHANGED',
                     turmaId: 'nenhuma',
                     turmaNome: 'Ninguém',
                     ativa: false,
                     recursos: false,
                     ativadaEm: null,
-                    escolaId: 'DEFAULT'
-                };
-                global.workspaceStream.emit('evento_realtime', payloadOff);
-                if (escolaFinal !== 'DEFAULT') {
-                    global.workspaceStream.emit('evento_realtime', { ...payloadOff, escolaId: escolaFinal });
-                }
+                    escolaId: escolaFinal
+                });
             }
             return res.json({ success: true, turmaId: 'nenhuma', turmaNome: 'Ninguém', ativa: false, recursos: false, ativadaEm: null });
         }
 
-        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(database, turmaId);
-
-        // 🔒 Recursos só podem ficar ativos se a lousa estiver ativa para a turma!
+        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(database, turmaId, escolaFinal);
         const lousaAtiva = !!ativa;
         const recursosAtivos = lousaAtiva ? !!recursos : false;
 
-        // Desativa sempre qualquer outra turma diferente desta para garantir que apenas a turma selecionada veja a lousa
         await database.collection('workspace_lousa_status').updateMany(
-            { id: { $nin: chavesBusca } },
+            { escolaId: escolaFinal, id: { $nin: chavesBusca } },
             { $set: { ativa: false, lousaAtiva: false, recursos: false, lousaRecursos: false, ativadaEm: null } }
         );
 
-        const statusAnterior = await database.collection('workspace_lousa_status').findOne({ id: idCanonico });
+        const statusAnterior = await database.collection('workspace_lousa_status').findOne({ escolaId: escolaFinal, id: idCanonico });
         const ativadaEm = lousaAtiva
             ? ((statusAnterior && statusAnterior.ativa && statusAnterior.ativadaEm) ? statusAnterior.ativadaEm : Date.now())
             : null;
@@ -2583,91 +2935,74 @@ router.put('/sala/workspace-lousa/status', verificarToken, async (req, res) => {
             nome: nomeTurma,
             ativa: lousaAtiva,
             recursos: recursosAtivos,
-            lousaAtiva: lousaAtiva,
+            lousaAtiva,
             lousaRecursos: recursosAtivos,
-            ativadaEm: ativadaEm,
+            ativadaEm,
             atualizadoEm: agoraIso,
             escolaId: escolaFinal,
-            professorId: req.usuario?.id || null
+            professorId: req.userId || null
         };
 
         await database.collection('workspace_lousa_status').updateOne(
-            { id: idCanonico },
+            { escolaId: escolaFinal, id: idCanonico },
             { $set: dadosStatus },
             { upsert: true }
         );
 
         if (nomeTurma && nomeTurma !== idCanonico) {
             await database.collection('workspace_lousa_status').updateOne(
-                { id: nomeTurma },
+                { escolaId: escolaFinal, id: nomeTurma },
                 { $set: { ...dadosStatus, id: nomeTurma } },
                 { upsert: true }
             );
         }
 
         if (global.workspaceStream) {
-            const payloadEvento = {
+            global.workspaceStream.emit('evento_realtime', {
                 type: 'LOUSA_STATUS_CHANGED',
                 turmaId: idCanonico,
                 turmaNome: nomeTurma,
                 ativa: lousaAtiva,
                 recursos: recursosAtivos,
-                ativadaEm: ativadaEm,
-                escolaId: 'DEFAULT'
-            };
-            global.workspaceStream.emit('evento_realtime', payloadEvento);
-            if (escolaFinal !== 'DEFAULT') {
-                global.workspaceStream.emit('evento_realtime', { ...payloadEvento, escolaId: escolaFinal });
-            }
+                ativadaEm,
+                escolaId: escolaFinal
+            });
         }
 
         res.json({ success: true, turmaId: idCanonico, turmaNome: nomeTurma, ativa: lousaAtiva, recursos: recursosAtivos, ativadaEm });
-    } catch (e) {
-        res.status(500).json({ success: false, error: 'Erro ao sincronizar lousa.' });
-    }
+    } catch (e) { res.status(500).json({ success: false, error: 'Erro ao sincronizar lousa.' }); }
 });
 
 router.get('/sala/workspace-lousa/status/:turmaId', verificarToken, async (req, res) => {
     try {
         const database = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const turmaIdReq = String(req.params.turmaId || 'nenhuma').trim();
 
         if (turmaIdReq.toLowerCase() === 'nenhuma' && req.query.estrito === 'true') {
             return res.json({ success: true, ativa: false, recursos: false, ativadaEm: null, turmaId: 'nenhuma', idCanonico: 'nenhuma', nomeTurma: 'Ninguém', salaAtivaId: 'nenhuma' });
         }
 
-        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(database, turmaIdReq);
+        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(database, turmaIdReq, escolaId);
 
-        // Consulta estrita do Professor ao selecionar uma turma no dropdown
         if (req.query.estrito === 'true') {
             const statusEstrito = await database.collection('workspace_lousa_status').findOne({
-                $or: [
-                    { id: { $in: chavesBusca } },
-                    { nome: { $in: chavesBusca } },
-                    { idOriginal: { $in: chavesBusca } }
-                ]
+                escolaId,
+                $or: [{ id: { $in: chavesBusca } }, { nome: { $in: chavesBusca } }, { idOriginal: { $in: chavesBusca } }]
             });
             const ativaE = !!(statusEstrito?.ativa || statusEstrito?.lousaAtiva);
             const recursosE = ativaE ? !!(statusEstrito?.recursos || statusEstrito?.lousaRecursos) : false;
             return res.json({
-                success: true,
-                ativa: ativaE,
-                recursos: recursosE,
+                success: true, ativa: ativaE, recursos: recursosE,
                 ativadaEm: ativaE ? (statusEstrito?.ativadaEm || Date.now()) : null,
-                turmaId: turmaIdReq,
-                idCanonico,
-                nomeTurma,
-                salaAtivaId: idCanonico
+                turmaId: turmaIdReq, idCanonico, nomeTurma, salaAtivaId: idCanonico
             });
         }
 
-        // 🎓 MODO ALUNO: Cruza 'usuarios' e 'alunos' para identificar todas as turmas deste aluno com precisão absoluta
         const candidatos = new Set(['global', 'Público Geral']);
-        if (idCanonico !== 'nenhuma') {
-            chavesBusca.forEach(k => candidatos.add(k));
-        }
+        if (idCanonico !== 'nenhuma') chavesBusca.forEach(k => candidatos.add(k));
 
-        const userId = req.query.userId ? String(req.query.userId).trim() : '';
+        const userId = String(ehEquipeWS(req) ? (req.query.userId || req.userId) : req.userId).trim();
         const alunoRefId = req.query.alunoRefId ? String(req.query.alunoRefId).trim() : '';
 
         const extrairTurmas = (v) => {
@@ -2686,6 +3021,7 @@ router.get('/sala/workspace-lousa/status/:turmaId', verificarToken, async (req, 
             const idsBusca = [userId, alunoRefId].filter(x => x && x !== 'undefined');
             if (idsBusca.length > 0) {
                 const contaUser = await database.collection('usuarios').findOne({
+                    escolaId,
                     $or: [{ id: { $in: idsBusca } }, { alunoRefId: { $in: idsBusca } }]
                 });
                 if (contaUser) {
@@ -2696,14 +3032,10 @@ router.get('/sala/workspace-lousa/status/:turmaId', verificarToken, async (req, 
                 }
 
                 const criteriosAluno = [{ id: { $in: idsBusca } }];
-                if (contaUser && contaUser.login) {
-                    criteriosAluno.push({ login: new RegExp(`^\\s*${String(contaUser.login).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') });
-                }
-                if (contaUser && contaUser.nome) {
-                    criteriosAluno.push({ nome: new RegExp(`^\\s*${String(contaUser.nome).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') });
-                }
+                if (contaUser?.login) criteriosAluno.push({ login: new RegExp(`^\\s*${escapeRegexWS(contaUser.login)}\\s*$`, 'i') });
+                if (contaUser?.nome) criteriosAluno.push({ nome: new RegExp(`^\\s*${escapeRegexWS(contaUser.nome)}\\s*$`, 'i') });
 
-                const fichaAluno = await database.collection('alunos').findOne({ $or: criteriosAluno });
+                const fichaAluno = await database.collection('alunos').findOne({ escolaId, $or: criteriosAluno });
                 if (fichaAluno) {
                     extrairTurmas(fichaAluno.turma);
                     extrairTurmas(fichaAluno.turmaId);
@@ -2715,28 +3047,19 @@ router.get('/sala/workspace-lousa/status/:turmaId', verificarToken, async (req, 
         const listaCandidatos = Array.from(candidatos).filter(Boolean);
         for (const cand of listaCandidatos) {
             if (cand !== 'global' && cand !== 'Público Geral' && cand !== 'nenhuma') {
-                const infoT = await resolverIdentidadeTurmaLousa(database, cand);
+                const infoT = await resolverIdentidadeTurmaLousa(database, cand, escolaId);
                 infoT.chavesBusca.forEach(k => candidatos.add(k));
             }
         }
 
-        const regexCandidatos = Array.from(candidatos).filter(Boolean).map(c => {
-            const esc = String(c).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            return new RegExp(`^\\s*${esc}\\s*$`, 'i');
-        });
+        const regexCandidatos = Array.from(candidatos).filter(Boolean).map(c => new RegExp(`^\\s*${escapeRegexWS(c)}\\s*$`, 'i'));
 
-        // 🛡️ BLOQUEIO RIGOROSO POR TURMA: Só retorna ativa se a lousa ativa pertencer exatamente à turma deste aluno (ou 'global')!
         const statusAtivo = await database.collection('workspace_lousa_status')
             .find({
+                escolaId,
                 $and: [
                     { $or: [{ ativa: true }, { lousaAtiva: true }] },
-                    {
-                        $or: [
-                            { id: { $in: regexCandidatos } },
-                            { nome: { $in: regexCandidatos } },
-                            { idOriginal: { $in: regexCandidatos } }
-                        ]
-                    }
+                    { $or: [{ id: { $in: regexCandidatos } }, { nome: { $in: regexCandidatos } }, { idOriginal: { $in: regexCandidatos } }] }
                 ]
             })
             .sort({ atualizadoEm: -1 })
@@ -2748,59 +3071,58 @@ router.get('/sala/workspace-lousa/status/:turmaId', verificarToken, async (req, 
         const salaAtivaId = statusAtivo ? (statusAtivo.idOriginal || statusAtivo.id) : idCanonico;
 
         res.json({
-            success: true,
-            ativa,
-            recursos,
+            success: true, ativa, recursos,
             ativadaEm: ativa ? (statusAtivo?.ativadaEm || Date.now()) : null,
-            turmaId: turmaIdReq,
-            idCanonico: salaAtivaId,
-            nomeTurma: statusAtivo?.nome || nomeTurma,
-            salaAtivaId: salaAtivaId
+            turmaId: turmaIdReq, idCanonico: salaAtivaId,
+            nomeTurma: statusAtivo?.nome || nomeTurma, salaAtivaId
         });
-    } catch (e) {
-        res.status(500).json({ success: false, ativa: false, recursos: false });
-    }
+    } catch (e) { res.status(500).json({ success: false, ativa: false, recursos: false }); }
 });
 
-router.delete('/sala/workspace-lousa/status/tudo', verificarToken, async (req, res) => {
+router.delete('/sala/workspace-lousa/status/tudo', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const db = await connectDB();
-        const r1 = await db.collection('workspace_lousa_status').deleteMany({});
-        const r2 = await db.collection('workspace_lousa_dados').deleteMany({});
+        const escolaId = obterEscolaWS(req);
+        const r1 = await db.collection('workspace_lousa_status').deleteMany({ escolaId });
+        const r2 = await db.collection('workspace_lousa_dados').deleteMany({ escolaId });
         res.json({ success: true, deletedStatus: r1.deletedCount, deletedDados: r2.deletedCount });
-    } catch (e) {
-        res.status(500).json({ success: false });
-    }
+    } catch (e) { res.status(500).json({ success: false }); }
 });
 
 router.put('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const turmaIdReq = String(req.params.turmaId || 'nenhuma').trim();
-        if (!turmaIdReq || turmaIdReq.toLowerCase() === 'nenhuma') {
-            return res.json({ success: true, count: 0 });
+        if (!turmaIdReq || turmaIdReq.toLowerCase() === 'nenhuma') return res.json({ success: true, count: 0 });
+
+        const { records, senderId } = req.body || {};
+        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(db, turmaIdReq, escolaId);
+
+        // 🛡️ Alunos só podem desenhar se a lousa estiver ativa COM recursos colaborativos liberados pelo professor
+        if (!ehEquipeWS(req)) {
+            const st = await db.collection('workspace_lousa_status').findOne({
+                escolaId,
+                $or: [{ id: { $in: chavesBusca } }, { nome: { $in: chavesBusca } }],
+                $and: [{ $or: [{ ativa: true }, { lousaAtiva: true }] }, { $or: [{ recursos: true }, { lousaRecursos: true }] }]
+            });
+            if (!st) return res.status(403).json({ success: false, error: 'Edição colaborativa na lousa não está liberada.' });
         }
 
-        const { records, senderId } = req.body;
-        const { idCanonico, nomeTurma } = await resolverIdentidadeTurmaLousa(db, turmaIdReq);
         const agoraIso = new Date().toISOString();
-
         const tiposValidos = new Set(['shape', 'asset', 'binding']);
-        const listaRecords = Array.isArray(records)
-            ? records.filter(r => r && tiposValidos.has(r.typeName))
-            : [];
+        const listaRecords = Array.isArray(records) ? records.filter(r => r && tiposValidos.has(r.typeName)) : [];
 
-        // Grava os dados isoladamente no ID desta turma específica!
         await db.collection('workspace_lousa_dados').updateOne(
-            { id: idCanonico },
-            { $set: { id: idCanonico, nome: nomeTurma, records: listaRecords, atualizadoEm: agoraIso } },
+            { escolaId, id: idCanonico },
+            { $set: { escolaId, id: idCanonico, nome: nomeTurma, records: listaRecords, atualizadoEm: agoraIso } },
             { upsert: true }
         );
 
         if (nomeTurma && nomeTurma !== idCanonico) {
             await db.collection('workspace_lousa_dados').updateOne(
-                { id: nomeTurma },
-                { $set: { id: nomeTurma, idOriginal: idCanonico, records: listaRecords, atualizadoEm: agoraIso } },
+                { escolaId, id: nomeTurma },
+                { $set: { escolaId, id: nomeTurma, idOriginal: idCanonico, records: listaRecords, atualizadoEm: agoraIso } },
                 { upsert: true }
             );
         }
@@ -2812,40 +3134,33 @@ router.put('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, r
                 turmaNome: nomeTurma,
                 senderId: senderId || null,
                 records: listaRecords,
-                escolaId: 'DEFAULT'
+                escolaId
             });
         }
 
         res.json({ success: true, turmaId: idCanonico, count: listaRecords.length });
-    } catch (e) {
-        res.status(500).json({ success: false });
-    }
+    } catch (e) { res.status(500).json({ success: false }); }
 });
 
 router.get('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
+        const escolaId = obterEscolaWS(req);
         const turmaIdReq = String(req.params.turmaId || 'nenhuma').trim();
         if (!turmaIdReq || turmaIdReq.toLowerCase() === 'nenhuma') {
             return res.json({ success: true, turmaId: 'nenhuma', nomeTurma: 'Ninguém', records: [] });
         }
 
-        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(db, turmaIdReq);
-
-        // Carrega estritamente as telas numeradas que foram criadas nesta turma!
+        const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(db, turmaIdReq, escolaId);
         const doc = await db.collection('workspace_lousa_dados').findOne({
-            $or: [{ id: {$in: chavesBusca } }, { idOriginal: { $in: chavesBusca } }, { nome: {$in: chavesBusca } }]
+            escolaId,
+            $or: [{ id: { $in: chavesBusca } }, { idOriginal: { $in: chavesBusca } }, { nome: { $in: chavesBusca } }]
         });
 
         const tiposValidos = new Set(['shape', 'asset', 'binding']);
-        const recordsLimpos = Array.isArray(doc?.records)
-            ? doc.records.filter(r => r && tiposValidos.has(r.typeName))
-            : [];
-
+        const recordsLimpos = Array.isArray(doc?.records) ? doc.records.filter(r => r && tiposValidos.has(r.typeName)) : [];
         res.json({ success: true, turmaId: idCanonico, nomeTurma, records: recordsLimpos });
-    } catch (e) {
-        res.status(500).json({ success: false, records: [] });
-    }
+    } catch (e) { res.status(500).json({ success: false, records: [] }); }
 });
 
 // ============================================================================
@@ -2853,12 +3168,13 @@ router.get('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, r
 // ============================================================================
 router.post('/posts/imersao', verificarToken, async (req, res) => {
     try {
-        const { termoBusca, alunoRefId, escolaId } = req.body;
+        const { termoBusca, alunoRefId } = req.body || {};
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        
-        let filtro = { escolaId: escolaId || 'DEFAULT' };
+
+        let filtro = { escolaId };
         if (alunoRefId && alunoRefId !== 'undefined') {
-            const aluno = await database.collection('alunos').findOne({ id: alunoRefId });
+            const aluno = await database.collection('alunos').findOne({ id: String(alunoRefId), escolaId });
             if (aluno) {
                 let minhasTurmas = Array.isArray(aluno.turmas) ? aluno.turmas : [aluno.turmas || aluno.turma];
                 filtro = { 
@@ -3017,8 +3333,8 @@ router.post('/posts/imersao/mais-quiz', verificarToken, async (req, res) => {
 router.get('/ingles/musica/status', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const userId = req.query.userId;
-        const escolaId = req.query.escolaId || 'DEFAULT';
+        const userId = String(req.userId || '');
+        const escolaId = obterEscolaWS(req);
 
         if (!userId) return res.status(400).json({ error: 'ID de utilizador ausente.' });
         
@@ -3043,7 +3359,8 @@ router.get('/ingles/musica/status', verificarToken, async (req, res) => {
 router.post('/ingles/musica/concluir', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const { userId, postId, apenasTrocar } = req.body;
+        const { postId, apenasTrocar } = req.body || {};
+        const userId = String(req.userId || '');
         if (!userId) return res.status(400).json({ error: 'Utilizador não identificado.' });
 
         const operacaoUpdate = { $unset: { musicaAtiva: "" } };
@@ -3067,11 +3384,12 @@ router.post('/ingles/musica/concluir', verificarToken, async (req, res) => {
 // 3. Iniciar um Treino Específico (Selecionado da Montra)
 router.post('/posts/imersao-musical', verificarToken, async (req, res) => {
     try {
-        const { postId, userId } = req.body;
+        const { postId } = req.body || {};
+        const userId = String(req.userId || '');
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        
-        // Puxa exatamente o post que o aluno clicou
-        const postOriginal = await database.collection('workspace_posts').findOne({ id: postId });
+
+        const postOriginal = await database.collection('workspace_posts').findOne({ id: postId, escolaId });
         if (!postOriginal) return res.status(404).json({ error: 'A música desapareceu dos arquivos da escola.' });
 
       // 🚀 OTIMIZAÇÃO DE TOKENS: Lemos diretamente a música clicada (postOriginal)
@@ -3137,10 +3455,12 @@ router.post('/posts/imersao-musical', verificarToken, async (req, res) => {
 // 4. Gerar Mais Dias (e atualizar a BD)
 router.post('/posts/imersao-musical/mais-dias', verificarToken, async (req, res) => {
     try {
-        const { userId, postId, ultimoDia } = req.body;
+        const { postId, ultimoDia } = req.body || {};
+        const userId = String(req.userId || '');
+        const escolaId = obterEscolaWS(req);
         const database = await connectDB();
-        
-        const post = await database.collection('workspace_posts').findOne({ id: postId });
+
+        const post = await database.collection('workspace_posts').findOne({ id: postId, escolaId });
         if (!post) return res.status(404).json({ error: 'A publicação com a música original já não existe.' });
 
         const maxDiasGeracao = Math.min(7, 30 - ultimoDia); 
@@ -3185,9 +3505,9 @@ router.post('/posts/imersao-musical/mais-dias', verificarToken, async (req, res)
 // 🎙️ REVISOR DE TRANSCRIÇÃO INTELIGENTE (PONTUAÇÃO PERFEITA)
 // ============================================================================
 router.post('/ingles/transcricao/corrigir', verificarToken, async (req, res) => {
+    const textoCru = String(req.body?.textoCru || '').trim();
+    if (!textoCru) return res.status(400).json({ error: 'Texto vazio.' });
     try {
-        const { textoCru } = req.body;
-        if (!textoCru) return res.status(400).json({ error: 'Texto vazio.' });
 
         const Groq = require('groq-sdk');
         const chaveApi = process.env.GROQ_API_KEY;
@@ -3319,28 +3639,25 @@ async function obterOuCriarProgressoSpaces(db, userIdInput) {
 }
 
 // 1. GET /api/workspace/english-spaces/progress (Retorna DRX unificado, Avatar, Veículos, Terreno e Lotes da Escola)
-router.get('/english-spaces/progress', async (req, res) => {
+router.get('/english-spaces/progress', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const headerUid = req.headers['x-user-id'] ? req.headers['x-user-id'] : 'demo_user';
-        const userId = req.query.userId ? req.query.userId : headerUid;
+        const escolaId = obterEscolaWS(req);
+        const userId = String(req.userId || 'demo_user');
         const progress = await obterOuCriarProgressoSpaces(db, userId);
 
-        // Busca os lotes residenciais construídos pelos alunos para exibir na Cidade 3D
-        const todosPerfis = await db.collection('workspace_spaces_progresso')
-            .find({})
-            .sort({ lastActivity: -1 })
-            .limit(8)
-            .toArray();
-        const usuarios = await db.collection('usuarios').find({}).toArray();
+        const [todosPerfis, usuarios] = await Promise.all([
+            db.collection('workspace_spaces_progresso').find({ escolaId }).sort({ lastActivity: -1 }).limit(8).toArray(),
+            db.collection('usuarios').find({ escolaId }, { projection: { id: 1, nome: 1, login: 1 } }).toArray()
+        ]);
         const mapaNomes = {};
         usuarios.forEach(u => {
-            if (u.id) mapaNomes[String(u.id)] = u.nome ? u.nome : (u.login ? u.login : 'Student');
+            if (u.id) mapaNomes[String(u.id)] = u.nome || u.login || 'Student';
         });
 
         const communityLots = todosPerfis.map((p, idx) => ({
             userId: p.userId,
-            ownerName: mapaNomes[String(p.userId)] ? mapaNomes[String(p.userId)] : (p.ownerName ? p.ownerName : `Student ${idx + 1}`),
+            ownerName: mapaNomes[String(p.userId)] || p.ownerName || `Student ${idx + 1}`,
             stage: (p.avatarConfig && typeof p.avatarConfig.houseStage === 'number') ? p.avatarConfig.houseStage : 1
         }));
 
@@ -3374,7 +3691,8 @@ router.put('/english-spaces/progress/customization', async (req, res) => {
     try {
         const db = await connectDB();
         const b = req.body ? req.body : {};
-        const uid = String(b.userId ? b.userId : 'demo_user').trim();
+        const uid = String(req.userId || 'demo_user').trim();
+        const escolaId = obterEscolaWS(req);
         const progress = await obterOuCriarProgressoSpaces(db, uid);
 
         const configAtual = progress.avatarConfig ? { ...progress.avatarConfig } : {
@@ -3454,6 +3772,7 @@ router.put('/english-spaces/progress/customization', async (req, res) => {
             avatarConfig: configAtual,
             totalXP: novoDRX,
             dovryx: novoDRX,
+            escolaId,
             lastActivity: new Date().toISOString()
         };
         if (b.ownerName && String(b.ownerName).trim()) {
@@ -3911,13 +4230,14 @@ function obterTourAtivoEscola(escolaId) {
     return tour;
 }
 
-router.get('/english-spaces/world/state', async (req, res) => {
+router.get('/english-spaces/world/state', verificarToken, async (req, res) => {
     try {
         limparJogadoresInativos3D();
-        const escolaId = String(req.query.escolaId || 'DEFAULT').trim();
+        const escolaId = obterEscolaWS(req);
+        const playersDaEscola = Array.from(_mundo3DJogadores.values()).filter(p => p.escolaId === escolaId);
         res.status(200).json({
             success: true,
-            players: Array.from(_mundo3DJogadores.values()),
+            players: playersDaEscola,
             activeTour: obterTourAtivoEscola(escolaId)
         });
     } catch (e) {
@@ -3925,20 +4245,20 @@ router.get('/english-spaces/world/state', async (req, res) => {
     }
 });
 
-router.post('/english-spaces/world/move', async (req, res) => {
+router.post('/english-spaces/world/move', verificarToken, async (req, res) => {
     try {
         limparJogadoresInativos3D();
-        const b = req.body ? req.body : {};
-        const userId = String(b.userId ? b.userId : '').trim();
-        const escolaId = String(b.escolaId ? b.escolaId : 'DEFAULT').trim();
+        const b = req.body || {};
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
         if (!userId) return res.status(200).json({ success: true, players: [], activeTour: obterTourAtivoEscola(escolaId) });
 
         const estadoJogador = {
             userId,
             escolaId,
-            nome: String(b.nome ? b.nome : 'Student').trim(),
-            avatar: b.avatar ? b.avatar : null,
-            role: String(b.role ? b.role : 'EXPLORER').trim(),
+            nome: String(b.nome || req.usuarioNome || 'Student').trim(),
+            avatar: b.avatar || null,
+            role: ehEquipeWS(req) ? String(b.role || 'TEACHER').trim() : 'EXPLORER',
             isFemale: typeof b.isFemale === 'boolean' ? b.isFemale : false,
             shirtColor: typeof b.shirtColor === 'number' ? b.shirtColor : null,
             shoeColor: typeof b.shoeColor === 'number' ? b.shoeColor : null,
@@ -3949,7 +4269,7 @@ router.post('/english-spaces/world/move', async (req, res) => {
             y: Number(b.y) || 0,
             z: Number(b.z) || 0,
             rotY: Number(b.rotY) || 0,
-            spaceId: String(b.spaceId ? b.spaceId : 'street').trim(),
+            spaceId: String(b.spaceId || 'street').trim(),
             torreAtual: b.torreAtual ? String(b.torreAtual).trim() : null,
             andarTorreAtual: Number(b.andarTorreAtual) || 1,
             updatedAt: Date.now()
@@ -3957,7 +4277,6 @@ router.post('/english-spaces/world/move', async (req, res) => {
 
         _mundo3DJogadores.set(userId, estadoJogador);
 
-        // Mantém a posição do tour sempre sincronizada com a posição ao vivo do professor
         const tourAtual = obterTourAtivoEscola(escolaId);
         if (tourAtual && tourAtual.teacherId === userId) {
             tourAtual.x = estadoJogador.x;
@@ -3971,16 +4290,13 @@ router.post('/english-spaces/world/move', async (req, res) => {
         }
 
         if (global.workspaceStream) {
-            global.workspaceStream.emit('evento_realtime', {
-                type: 'ES_WORLD_MOVE',
-                player: estadoJogador,
-                escolaId
-            });
+            global.workspaceStream.emit('evento_realtime', { type: 'ES_WORLD_MOVE', player: estadoJogador, escolaId });
         }
 
+        const playersDaEscola = Array.from(_mundo3DJogadores.values()).filter(p => p.escolaId === escolaId);
         res.status(200).json({
             success: true,
-            players: Array.from(_mundo3DJogadores.values()),
+            players: playersDaEscola,
             activeTour: obterTourAtivoEscola(escolaId)
         });
     } catch (e) {
@@ -3988,28 +4304,22 @@ router.post('/english-spaces/world/move', async (req, res) => {
     }
 });
 
-// 🎓 MODO TOUR GUIADO DO PROFESSOR (START, CALL_HERE, ANNOUNCE, FOLLOW_TOGGLE, BONUS_DRX, STOP)
-router.post('/english-spaces/world/tour', async (req, res) => {
+// 🎓 MODO TOUR GUIADO DO PROFESSOR (RESTRITO À EQUIPE!)
+router.post('/english-spaces/world/tour', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
-        const b = req.body ? req.body : {};
-        const escolaId = String(b.escolaId || 'DEFAULT').trim();
+        const b = req.body || {};
+        const escolaId = obterEscolaWS(req);
         const action = String(b.action || '').trim().toUpperCase();
-        const teacherId = String(b.teacherId || '').trim();
-        const teacherName = String(b.teacherName || 'Professor').trim();
+        const teacherId = String(req.userId || b.teacherId || '').trim();
+        const teacherName = String(b.teacherName || req.usuarioNome || 'Professor').trim();
 
-        if (!teacherId || !action) {
-            return res.status(400).json({ success: false, error: 'Dados incompletos do tour.' });
-        }
+        if (!teacherId || !action) return res.status(400).json({ success: false, error: 'Dados incompletos do tour.' });
 
         if (action === 'STOP') {
             _toursGuiadosPorEscola.delete(escolaId);
             if (global.workspaceStream) {
                 global.workspaceStream.emit('evento_realtime', {
-                    type: 'ES_WORLD_TOUR',
-                    action: 'STOP',
-                    tour: { active: false, teacherId },
-                    timestamp: Date.now(),
-                    escolaId
+                    type: 'ES_WORLD_TOUR', action: 'STOP', tour: { active: false, teacherId }, timestamp: Date.now(), escolaId
                 });
             }
             return res.status(200).json({ success: true, tour: null });
@@ -4021,12 +4331,8 @@ router.post('/english-spaces/world/tour', async (req, res) => {
             escolaId,
             teacherId,
             teacherName,
-            followEnabled: typeof b.followEnabled === 'boolean'
-                ? b.followEnabled
-                : (anterior ? Boolean(anterior.followEnabled) : true),
-            message: b.message !== undefined
-                ? String(b.message).trim().slice(0, 140)
-                : (anterior?.message || 'Follow me around English City!'),
+            followEnabled: typeof b.followEnabled === 'boolean' ? b.followEnabled : (anterior ? Boolean(anterior.followEnabled) : true),
+            message: b.message !== undefined ? String(b.message).trim().slice(0, 140) : (anterior?.message || 'Follow me around English City!'),
             x: Number(b.x) || 0,
             y: Number(b.y) || 0,
             z: Number(b.z) || 0,
@@ -4052,57 +4358,48 @@ router.post('/english-spaces/world/tour', async (req, res) => {
         }
 
         res.status(200).json({ success: true, tour: tourAtualizado });
-    } catch (e) {
-        res.status(200).json({ success: false });
-    }
+    } catch (e) { res.status(200).json({ success: false }); }
 });
 
-router.post('/english-spaces/world/speak', async (req, res) => {
+router.post('/english-spaces/world/speak', verificarToken, async (req, res) => {
     try {
-        const b = req.body ? req.body : {};
-        const userId = String(b.userId ? b.userId : '').trim();
-        const texto = String(b.text ? b.text : '').trim();
+        const b = req.body || {};
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
+        const texto = String(b.text || '').trim().slice(0, 200);
         if (!userId || !texto) return res.status(200).json({ success: true });
 
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'ES_WORLD_SPEAK',
                 speakerId: userId,
-                speakerName: String(b.nome ? b.nome : 'Student').trim(),
-                speakerRole: String(b.role ? b.role : 'STUDENT').trim(),
+                speakerName: String(b.nome || req.usuarioNome || 'Student').trim(),
+                speakerRole: ehEquipeWS(req) ? 'TEACHER' : 'STUDENT',
                 text: texto,
-                x: Number(b.x) ? Number(b.x) : 0,
-                z: Number(b.z) ? Number(b.z) : 0,
-                spaceId: String(b.spaceId ? b.spaceId : 'street').trim(),
+                x: Number(b.x) || 0,
+                z: Number(b.z) || 0,
+                spaceId: String(b.spaceId || 'street').trim(),
                 timestamp: Date.now(),
-                escolaId: 'DEFAULT'
+                escolaId
             });
         }
 
         res.status(200).json({ success: true });
-    } catch (e) {
-        res.status(200).json({ success: true });
-    }
+    } catch (e) { res.status(200).json({ success: true }); }
 });
 
-router.post('/english-spaces/world/leave', async (req, res) => {
+router.post('/english-spaces/world/leave', verificarToken, async (req, res) => {
     try {
-        const b = req.body ? req.body : {};
-        const userId = String(b.userId ? b.userId : '').trim();
+        const userId = String(req.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
         if (userId) {
             _mundo3DJogadores.delete(userId);
             if (global.workspaceStream) {
-                global.workspaceStream.emit('evento_realtime', {
-                    type: 'ES_WORLD_LEAVE',
-                    userId,
-                    escolaId: 'DEFAULT'
-                });
+                global.workspaceStream.emit('evento_realtime', { type: 'ES_WORLD_LEAVE', userId, escolaId });
             }
         }
         res.status(200).json({ success: true });
-    } catch (e) {
-        res.status(200).json({ success: true });
-    }
+    } catch (e) { res.status(200).json({ success: true }); }
 });
 
 // ============================================================================
@@ -4181,14 +4478,15 @@ router.put('/english-spaces/progress/furniture', async (req, res) => {
 });
 
 // 2. Listar casas mobiliadas da comunidade + móveis do próprio aluno
-router.get('/english-spaces/world/houses', async (req, res) => {
+router.get('/english-spaces/world/houses', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
-        const uid = String(req.query.userId || '').trim();
+        const escolaId = obterEscolaWS(req);
+        const uid = String(req.userId || '').trim();
 
         const [perfis, usuarios, meuDoc] = await Promise.all([
-            db.collection('workspace_spaces_progresso').find({}).sort({ lastActivity: -1 }).limit(16).toArray(),
-            db.collection('usuarios').find({}).toArray(),
+            db.collection('workspace_spaces_progresso').find({ escolaId }).sort({ lastActivity: -1 }).limit(16).toArray(),
+            db.collection('usuarios').find({ escolaId }, { projection: { id: 1, nome: 1, login: 1 } }).toArray(),
             uid ? db.collection('workspace_spaces_progresso').findOne({ userId: uid }) : Promise.resolve(null)
         ]);
 
@@ -4487,14 +4785,11 @@ router.post('/english-spaces/progress/fluency-log', async (req, res) => {
 });
 
 // 2. Relatório Pedagógico Agregado para o Professor / Gestor
-router.get('/english-spaces/teacher/report', verificarToken, async (req, res) => {
+router.get('/english-spaces/teacher/report', verificarToken, exigirEquipeWS, async (req, res) => {
     try {
         const db = await connectDB();
-        const escolaId = String(req.query.escolaId || 'DEFAULT').trim();
-        const filtroEscola = escolaId !== 'DEFAULT'
-            ? { $or: [{ escolaId }, { escolaId: 'DEFAULT' }, { escolaId: { $exists: false } }] }
-            : {};
-
+        const escolaId = obterEscolaWS(req);
+        const filtroEscola = { escolaId };
         const [progressos, usuarios, alunosTodos] = await Promise.all([
             db.collection('workspace_spaces_progresso').find(filtroEscola).toArray(),
             db.collection('usuarios').find(filtroEscola).toArray(),
