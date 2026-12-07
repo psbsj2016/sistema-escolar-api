@@ -137,16 +137,30 @@ router.get('/sistema/logs-validacao-contratos', async (req, res) => {
 });
 
 // ============================================================================
-// 💾 ROTAS DE BACKUP AUTOMÁTICO / MANUAL (EXCLUSIVO GESTOR)
+// 💾 ROTAS DE BACKUP AUTOMÁTICO / MANUAL + CONFIGURAÇÃO E OAUTH (EXCLUSIVO GESTOR)
 // ============================================================================
 router.get('/sistema/backups', async (req, res) => {
     try {
         const database = await connectDB();
         if (!(await exigirGestorData(database, req, res))) return;
-        const lista = await backupService.listarBackupsEscola(req.escolaId);
-        res.json(lista);
+        const [backups, config] = await Promise.all([
+            backupService.listarBackupsEscola(req.escolaId),
+            backupService.obterConfigBackupEscola(req.escolaId)
+        ]);
+        res.json({ backups, config });
     } catch (error) {
         res.status(500).json({ error: 'Erro ao listar backups.' });
+    }
+});
+
+router.put('/sistema/backups/config', async (req, res) => {
+    try {
+        const database = await connectDB();
+        if (!(await exigirGestorData(database, req, res))) return;
+        const config = await backupService.salvarConfigBackupEscola(req.escolaId, req.body || {});
+        res.json({ success: true, config });
+    } catch (error) {
+        res.status(500).json({ error: error.message || 'Erro ao salvar configuração de backup.' });
     }
 });
 
@@ -157,7 +171,8 @@ router.post('/sistema/backups/gerar', async (req, res) => {
         const resumo = await backupService.gerarBackupEscola(req.escolaId, 'manual');
         res.json({ success: true, backup: resumo });
     } catch (error) {
-        res.status(500).json({ error: 'Erro ao gerar backup na nuvem.' });
+        console.error('Erro ao gerar backup:', error);
+        res.status(500).json({ error: error.message || 'Erro ao gerar backup na nuvem.' });
     }
 });
 
@@ -174,6 +189,66 @@ router.get('/sistema/backups/:id/download', async (req, res) => {
         res.json(backup);
     } catch (error) {
         res.status(500).json({ error: 'Erro ao baixar backup.' });
+    }
+});
+
+router.delete('/sistema/backups/:id', async (req, res) => {
+    try {
+        const database = await connectDB();
+        if (!(await exigirGestorData(database, req, res))) return;
+        const ok = await backupService.excluirBackupPorId(req.escolaId, req.params.id);
+        if (!ok) return res.status(404).json({ error: 'Backup não encontrado.' });
+        res.json({ success: true });
+    } catch (error) {
+        res.status(500).json({ error: 'Erro ao excluir backup.' });
+    }
+});
+
+router.get('/sistema/backups/oauth/:provider/iniciar', async (req, res) => {
+    try {
+        const database = await connectDB();
+        if (!(await exigirGestorData(database, req, res))) return;
+        const url = backupService.gerarUrlConexaoOAuth(req.params.provider, req.escolaId, req.userId);
+        res.json({ success: true, url });
+    } catch (error) {
+        res.status(400).json({ error: error.message || 'Erro ao iniciar conexão com a nuvem.' });
+    }
+});
+
+router.get('/sistema/backups/oauth/:provider/callback', async (req, res) => {
+    const provider = String(req.params.provider || '').toLowerCase();
+    const { code, state, error } = req.query || {};
+    const htmlResposta = (sucesso, mensagem) => `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Conexão de Backup</title></head><body style="font-family:Arial,sans-serif;text-align:center;padding:40px;background:#f8fafc;color:#1e293b;">
+        <div style="max-width:420px;margin:0 auto;background:#fff;padding:28px;border-radius:14px;box-shadow:0 10px 25px rgba(0,0,0,0.08);">
+            <div style="font-size:42px;margin-bottom:10px;">${sucesso ? '✅' : '⚠️'}</div>
+            <h2 style="margin:0 0 10px 0;">${sucesso ? 'Conta Conectada!' : 'Não foi possível conectar'}</h2>
+            <p style="font-size:14px;color:#475569;">${String(mensagem || '').replace(/</g, '&lt;')}</p>
+        </div>
+        <script>
+            try { if (window.opener) window.opener.postMessage({ type: 'BACKUP_OAUTH_RESULT', provider: '${provider}', success: ${Boolean(sucesso)} }, '*'); } catch (e) {}
+            setTimeout(() => { if (window.opener) window.close(); else window.location.href = '/#backup'; }, 1400);
+        </script>
+    </body></html>`;
+
+    try {
+        if (error) return res.status(400).send(htmlResposta(false, 'Autorização cancelada pelo usuário.'));
+        if (!code || !state) return res.status(400).send(htmlResposta(false, 'Parâmetros de retorno ausentes.'));
+
+        const info = await backupService.processarCallbackOAuth(provider, String(code), String(state), req.escolaId);
+        res.send(htmlResposta(true, `Conta ${info.email || ''} vinculada com sucesso! Seus backups serão atualizados automaticamente.`));
+    } catch (err) {
+        res.status(400).send(htmlResposta(false, err.message || 'Erro ao concluir conexão.'));
+    }
+});
+
+router.post('/sistema/backups/oauth/:provider/desconectar', async (req, res) => {
+    try {
+        const database = await connectDB();
+        if (!(await exigirGestorData(database, req, res))) return;
+        const config = await backupService.desconectarProvedorOAuth(req.escolaId, req.params.provider);
+        res.json({ success: true, config });
+    } catch (error) {
+        res.status(400).json({ error: error.message || 'Erro ao desconectar conta.' });
     }
 });
 
