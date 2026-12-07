@@ -258,7 +258,7 @@ class PttAIEngine {
                 respostaGerada = arrayDeRespostas[Math.floor(Math.random() * arrayDeRespostas.length)];
             }
             // ✅ Substitui literalmente [TEMA] em vez de cada letra T/E/M/A
-            respostaGerada = respostaGerada.replace(/[TEMA]/g, temaExtraido);
+            respostaGerada = respostaGerada.replaceAll('[TEMA]', temaExtraido);
 
             return {
                 intencaoDetetada: `emergencia_${intencao}`,
