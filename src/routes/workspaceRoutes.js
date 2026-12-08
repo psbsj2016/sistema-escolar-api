@@ -2643,14 +2643,6 @@ router.put('/sala/workspace-lousa/status', verificarToken, exigirEquipeWS, async
             { upsert: true }
         );
 
-        if (nomeTurma && nomeTurma !== idCanonico) {
-            await database.collection('workspace_lousa_status').updateOne(
-                { escolaId: escolaFinal, id: nomeTurma },
-                { $set: { ...dadosStatus, id: nomeTurma } },
-                { upsert: true }
-            );
-        }
-
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'LOUSA_STATUS_CHANGED',
@@ -2813,14 +2805,6 @@ router.put('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, r
             { upsert: true }
         );
 
-        if (nomeTurma && nomeTurma !== idCanonico) {
-            await db.collection('workspace_lousa_dados').updateOne(
-                { escolaId, id: nomeTurma },
-                { $set: { escolaId, id: nomeTurma, idOriginal: idCanonico, records: listaRecords, atualizadoEm: agoraIso } },
-                { upsert: true }
-            );
-        }
-
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'LOUSA_DADOS_CHANGED',
@@ -2846,15 +2830,39 @@ router.get('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, r
         }
 
         const { idCanonico, nomeTurma, chavesBusca } = await resolverIdentidadeTurmaLousa(db, turmaIdReq, escolaId);
-        const doc = await db.collection('workspace_lousa_dados').findOne({
-            escolaId,
-            $or: [{ id: { $in: chavesBusca } }, { idOriginal: { $in: chavesBusca } }, { nome: { $in: chavesBusca } }]
-        });
+        const doc = await db.collection('workspace_lousa_dados')
+            .find({
+                escolaId,
+                $or: [{ id: { $in: chavesBusca } }, { idOriginal: { $in: chavesBusca } }, { nome: { $in: chavesBusca } }]
+            })
+            .sort({ atualizadoEm: -1 })
+            .limit(1)
+            .next();
 
         const tiposValidos = new Set(['shape', 'asset', 'binding']);
         const recordsLimpos = Array.isArray(doc?.records) ? doc.records.filter(r => r && tiposValidos.has(r.typeName)) : [];
         res.json({ success: true, turmaId: idCanonico, nomeTurma, records: recordsLimpos });
     } catch (e) { res.status(500).json({ success: false, records: [] }); }
+});
+
+// 🔴 CANAL LEVE DO LASER EM TEMPO REAL (ZERO ESCRITA NO MONGODB)
+router.post('/sala/workspace-lousa/laser/:turmaId', verificarToken, (req, res) => {
+    const turmaIdReq = String(req.params.turmaId || '').trim();
+    if (!turmaIdReq || turmaIdReq.toLowerCase() === 'nenhuma') return res.json({ success: true });
+    const { senderId, laserHead, laserTrail, activeScreenIndex, turmaNome } = req.body || {};
+    if (global.workspaceStream) {
+        global.workspaceStream.emit('evento_realtime', {
+            type: 'LOUSA_LASER_MOVE',
+            turmaId: turmaIdReq,
+            turmaNome: turmaNome || turmaIdReq,
+            senderId: senderId || null,
+            laserHead: laserHead || null,
+            laserTrail: Array.isArray(laserTrail) ? laserTrail.slice(-36) : [],
+            activeScreenIndex: Number(activeScreenIndex) || 0,
+            escolaId: obterEscolaWS(req)
+        });
+    }
+    res.json({ success: true });
 });
 
 // ============================================================================
