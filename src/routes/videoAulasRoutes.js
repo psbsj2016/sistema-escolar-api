@@ -14,6 +14,35 @@ const LIMITE_MB_VIDEO = 800;
 const PASTA_NUVEM_VIDEOS = 'workspace_video_aulas';
 const JANELA_PRESENCA_LIVE_MS = 65 * 1000;
 
+// 🔒 Fila de lock em memória por sala para eliminar condição de corrida em participantesAtivos e enquetes
+const _locksLive = new Map();
+function executarComLockLive(chave, fn) {
+    const k = String(chave || 'default');
+    const anterior = _locksLive.get(k) || Promise.resolve();
+    const atual = anterior.then(fn, fn);
+    _locksLive.set(k, atual.finally(() => {
+        if (_locksLive.get(k) === atual) _locksLive.delete(k);
+    }));
+    return atual;
+}
+
+function extrairPublicIdCloudinary(url) {
+    try {
+        const s = String(url || '');
+        if (!s.includes('res.cloudinary.com') || !s.includes('/upload/')) return null;
+        const depoisUpload = s.split('/upload/')[1].split('?')[0];
+        const semVersao = depoisUpload.replace(/^v\d+\//, '');
+        return semVersao.replace(/\.[^/.]+$/, '');
+    } catch (e) {
+        return null;
+    }
+}
+
+function extrairMiniaturaYoutube(url) {
+    const m = String(url || '').match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
+    return m ? `https://img.youtube.com/vi/${m[1]}/hqdefault.jpg` : null;
+}
+
 // 🧹 Remove participantes cujo último sinal de vida (heartbeat) já expirou
 function limparParticipantesExpirados(lista, agoraMs = Date.now()) {
     if (!Array.isArray(lista)) return [];
@@ -443,7 +472,7 @@ router.get('/catalogo', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 3. PUBLICAR E APAGAR VÍDEO-AULAS (ISOLADAS POR ESCOLA)
+// 3. PUBLICAR, EDITAR E APAGAR VÍDEO-AULAS (COM ANEXO DE APOIO E LIMPEZA CLOUDINARY)
 // ============================================================================
 router.post('/videos', verificarToken, async (req, res) => {
     try {
@@ -457,12 +486,15 @@ router.post('/videos', verificarToken, async (req, res) => {
         const escolaId = obterEscolaIdSeguro(req);
         const assuntoLimpo = String(b.assunto || 'Aulas Gerais').trim();
         const assuntoSlug = gerarSlugAssunto(assuntoLimpo);
+        const urlVideoLimpa = String(b.urlVideo).trim();
 
         let ordemSequencia = parseInt(b.ordem, 10);
         if (!ordemSequencia || isNaN(ordemSequencia)) {
             const qtdNoAssunto = await db.collection('workspace_video_aulas').countDocuments({ escolaId, assuntoSlug });
             ordemSequencia = qtdNoAssunto + 1;
         }
+
+        const miniaturaFinal = b.miniatura || extrairMiniaturaYoutube(urlVideoLimpa) || null;
 
         const novoVideo = {
             id: 'vid_' + crypto.randomUUID(),
@@ -472,9 +504,11 @@ router.post('/videos', verificarToken, async (req, res) => {
             assunto: assuntoLimpo,
             assuntoSlug: assuntoSlug,
             ordem: ordemSequencia,
-            urlVideo: String(b.urlVideo).trim(),
-            miniatura: b.miniatura || null,
+            urlVideo: urlVideoLimpa,
+            miniatura: miniaturaFinal,
             duracaoSegundos: Number(b.duracaoSegundos) || 0,
+            materialUrl: b.materialUrl ? String(b.materialUrl).trim() : null,
+            materialNome: b.materialNome ? String(b.materialNome).trim() : null,
             destino: b.destino || 'global',
             destinoNome: b.destinoNome || 'Todas as Turmas',
             autorId: String(req.userId || b.autorId || ''),
@@ -483,6 +517,7 @@ router.post('/videos', verificarToken, async (req, res) => {
             visualizacoes: 0,
             likes: [],
             concluidosPor: [],
+            progressoPorAluno: {},
             comentarios: [],
             dataCriacao: new Date().toISOString()
         };
@@ -542,9 +577,15 @@ router.put('/videos/:id', verificarToken, async (req, res) => {
             atualizadoEm: new Date().toISOString()
         };
 
+        if (b.materialUrl !== undefined) {
+            camposAtualizados.materialUrl = b.materialUrl ? String(b.materialUrl).trim() : null;
+            camposAtualizados.materialNome = b.materialNome ? String(b.materialNome).trim() : null;
+        }
+
         if (b.urlVideo && String(b.urlVideo).trim()) {
-            camposAtualizados.urlVideo = String(b.urlVideo).trim();
-            if (b.miniatura !== undefined) camposAtualizados.miniatura = b.miniatura;
+            const novaUrl = String(b.urlVideo).trim();
+            camposAtualizados.urlVideo = novaUrl;
+            camposAtualizados.miniatura = b.miniatura || extrairMiniaturaYoutube(novaUrl) || existente.miniatura || null;
             if (b.duracaoSegundos !== undefined && Number(b.duracaoSegundos) > 0) {
                 camposAtualizados.duracaoSegundos = Number(b.duracaoSegundos);
             }
@@ -585,6 +626,14 @@ router.delete('/videos/:id', verificarToken, async (req, res) => {
         if (!podeApagar) return res.status(403).json({ error: 'Sem permissão.' });
 
         const escolaId = obterEscolaIdSeguro(req);
+        const video = await db.collection('workspace_video_aulas').findOne({ id: req.params.id, escolaId });
+        if (video && video.urlVideo) {
+            const publicId = extrairPublicIdCloudinary(video.urlVideo);
+            if (publicId) {
+                cloudinary.uploader.destroy(publicId, { resource_type: 'video' }).catch(() => {});
+            }
+        }
+
         await db.collection('workspace_video_aulas').deleteOne({ id: req.params.id, escolaId });
         res.status(200).json({ success: true });
     } catch (error) {
@@ -593,15 +642,16 @@ router.delete('/videos/:id', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 4. INTERATIVIDADE (COMENTÁRIOS, LIKES E CONCLUSÃO)
+// 4. INTERATIVIDADE (COMENTÁRIOS C/ MODERAÇÃO, LIKES, CONCLUSÃO E PROGRESSO)
 // ============================================================================
 router.post('/videos/:id/interagir', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
         const escolaId = obterEscolaIdSeguro(req);
         const videoId = req.params.id;
-        const { acao, autorNome, textoComentario } = req.body || {};
+        const { acao, autorNome, textoComentario, comentarioId, tempoAtual, duracaoTotal } = req.body || {};
         const userId = String(req.userId || req.body?.userId || '').trim();
+        const isProf = await verificarSeEhProfessorOuGestor(db, req);
 
         const video = await db.collection('workspace_video_aulas').findOne({ id: videoId, escolaId });
         if (!video) return res.status(404).json({ error: 'Vídeo não encontrado.' });
@@ -609,6 +659,17 @@ router.post('/videos/:id/interagir', verificarToken, async (req, res) => {
         if (acao === 'view') {
             await db.collection('workspace_video_aulas').updateOne({ id: videoId, escolaId }, { $inc: { visualizacoes: 1 } });
             return res.status(200).json({ success: true });
+        }
+        if (acao === 'progresso' && userId) {
+            const seg = Math.max(0, Math.floor(Number(tempoAtual) || 0));
+            const dur = Math.max(0, Math.floor(Number(duracaoTotal) || Number(video.duracaoSegundos) || 0));
+            const chave = `progressoPorAluno.${userId.replace(/\./g, '_')}`;
+            const updateObj = {
+                [chave]: { seg, duracao: dur, atualizadoEm: new Date().toISOString() }
+            };
+            if (dur > 0 && !video.duracaoSegundos) updateObj.duracaoSegundos = dur;
+            await db.collection('workspace_video_aulas').updateOne({ id: videoId, escolaId }, { $set: updateObj });
+            return res.status(200).json({ success: true, seg, duracao: dur });
         }
         if (acao === 'like' && userId) {
             let likes = Array.isArray(video.likes) ? [...video.likes] : [];
@@ -628,12 +689,25 @@ router.post('/videos/:id/interagir', verificarToken, async (req, res) => {
             const novoCom = {
                 id: 'com_' + crypto.randomUUID(),
                 autorId: userId,
-                autorNome: autorNome || 'Aluno',
+                autorNome: autorNome || (isProf ? 'Professor' : 'Aluno'),
+                autorRole: isProf ? 'professor' : 'aluno',
                 texto: String(textoComentario).trim(),
                 data: new Date().toISOString()
             };
             await db.collection('workspace_video_aulas').updateOne({ id: videoId, escolaId }, { $push: { comentarios: novoCom } });
             return res.status(201).json({ success: true, comentario: novoCom });
+        }
+        if (acao === 'apagar_comentario' && comentarioId) {
+            const comAlvo = (video.comentarios || []).find(c => String(c.id) === String(comentarioId));
+            if (!comAlvo) return res.status(404).json({ error: 'Comentário não encontrado.' });
+            if (!isProf && String(comAlvo.autorId) !== userId) {
+                return res.status(403).json({ error: 'Sem permissão para excluir este comentário.' });
+            }
+            await db.collection('workspace_video_aulas').updateOne(
+                { id: videoId, escolaId },
+                { $pull: { comentarios: { id: String(comentarioId) } } }
+            );
+            return res.status(200).json({ success: true, comentarioId });
         }
         res.status(400).json({ error: 'Ação inválida.' });
     } catch (error) {
@@ -675,6 +749,8 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
             ativa: false,
             alunosAutorizados: [],
             pedidosEntrada: [],
+            historicoPresenca: {},
+            enqueteAtiva: null,
             duracaoMaximaHoras: 4,
             criadaEm: agoraIso,
             inicioUsoEm: null,
@@ -713,8 +789,15 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
                 const alunosAlvo = destino === 'global'
                     ? alunos
                     : alunos.filter(a => {
-                        const minhasTurmas = Array.isArray(a.turmas) ? a.turmas : [a.turma, a.turmaId];
-                        return minhasTurmas.some(t => normalizarTexto(t) === normalizarTexto(destino) || normalizarTexto(t) === normalizarTexto(destinoNome));
+                        const minhasTurmas = [];
+                        const addT = (v) => {
+                            if (!v) return;
+                            if (Array.isArray(v)) v.forEach(addT);
+                            else if (typeof v === 'object') { addT(v.id); addT(v.nome); }
+                            else minhasTurmas.push(normalizarTexto(v));
+                        };
+                        addT(a.turmas); addT(a.turma); addT(a.turmaId);
+                        return minhasTurmas.includes(normalizarTexto(destino)) || minhasTurmas.includes(normalizarTexto(destinoNome));
                     });
 
                 if (alunosAlvo.length > 0) {
@@ -774,8 +857,10 @@ router.post('/live/iniciar', verificarToken, async (req, res) => {
         const agoraIso = new Date().toISOString();
         const expiraEm = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
 
+        const autorIdAtual = String(req.userId || b.autorId || '').trim();
+        // Encerra apenas live anterior do MESMO professor (permite aulas simultâneas de professores diferentes!)
         await db.collection('workspace_video_lives').updateMany(
-            { escolaId, ativa: true },
+            autorIdAtual ? { escolaId, ativa: true, autorId: autorIdAtual } : { escolaId, ativa: true },
             { $set: { ativa: false, encerradaEm: agoraIso } }
         );
 
@@ -1115,14 +1200,15 @@ router.get('/live/acesso/:token', verificarToken, async (req, res) => {
             }
         }
 
-        res.status(200).json({ success: true, live });
+        const encerrada = Boolean(!live.ativa && live.encerradaEm);
+        res.status(200).json({ success: true, live, encerrada });
     } catch (error) {
         res.status(500).json({ success: false, error: 'Erro ao validar link da live.' });
     }
 });
 
 // ============================================================================
-// 6. CANAL EM TEMPO REAL (CHAT, REAÇÕES, MIC, CÂMARA, MÃO, LOUSA E PRESENÇA)
+// 6. CANAL EM TEMPO REAL (MODERAÇÃO, ENQUETE RELÂMPAGO, CHAT, REAÇÕES E PRESENÇA)
 // ============================================================================
 router.post('/live/evento', verificarToken, async (req, res) => {
     try {
@@ -1131,54 +1217,103 @@ router.post('/live/evento', verificarToken, async (req, res) => {
         const db = await connectDB();
 
         const isProfEvento = await verificarSeEhProfessorOuGestor(db, req);
-        if (b.subtipo === 'PROJETAR_LOUSA') {
-            if (!isProfEvento) {
-                return res.status(403).json({ error: 'Apenas o Professor pode projetar ou encerrar a lousa.' });
-            }
-            await db.collection('workspace_video_lives').updateMany(
-                { escolaId, ativa: true },
-                { $set: { lousaProjetada: Boolean(b.lousaAtiva) } }
-            );
+        const subtipo = String(b.subtipo || 'CHAT').trim();
+        const eventosExclusivosProf = new Set([
+            'PROJETAR_LOUSA', 'SILENCIAR_TODOS', 'SILENCIAR_ALUNO', 'REMOVER_ALUNO', 'ENQUETE_NOVA', 'ENQUETE_ENCERRAR'
+        ]);
+        if (eventosExclusivosProf.has(subtipo) && !isProfEvento) {
+            return res.status(403).json({ error: 'Ação restrita ao Professor ou Gestor.' });
         }
 
-        if (b.salaCodigo && ['STATUS_MIC', 'STATUS_CAM', 'MAO_LEVANTADA', 'SAIU_ALUNO'].includes(b.subtipo)) {
-            const live = await db.collection('workspace_video_lives').findOne({ codigoSala: b.salaCodigo, escolaId, ativa: true });
-            if (live) {
-                const agoraMs = Date.now();
-                let lista = limparParticipantesExpirados(live.participantesAtivos, agoraMs);
-                const autorIdStr = String(b.autorId || '').trim();
-                const peerIdStr = String(b.peerId || '').trim();
-                const nomeNorm = normalizarTexto(b.autorNome || b.nome || '');
+        const autorIdSeguro = (isProfEvento && b.autorId) ? String(b.autorId).trim() : String(req.userId || '').trim();
+        let enqueteAtualizada = b.enquete || null;
 
-                if (b.subtipo === 'SAIU_ALUNO') {
-                    lista = lista.filter(p =>
-                        !(autorIdStr && String(p.userId) === autorIdStr) &&
-                        !(peerIdStr && String(p.peerId) === peerIdStr) &&
-                        !(nomeNorm && !autorIdStr && !peerIdStr && normalizarTexto(p.nome) === nomeNorm)
-                    );
-                } else {
-                    lista = lista.map(p => {
-                        const mesmo = (autorIdStr && String(p.userId) === autorIdStr) ||
-                                      (peerIdStr && String(p.peerId) === peerIdStr) ||
-                                      (nomeNorm && !autorIdStr && !peerIdStr && normalizarTexto(p.nome) === nomeNorm);
-                        if (!mesmo) return p;
-                        return {
-                            ...p,
-                            micAtivo: b.subtipo === 'STATUS_MIC' ? (b.texto === 'ATIVO' || Boolean(b.micAtivo)) : Boolean(p.micAtivo),
-                            camAtiva: b.subtipo === 'STATUS_CAM' ? (b.texto === 'ATIVA' || Boolean(b.camAtiva)) : Boolean(p.camAtiva),
-                            maoLevantada: b.subtipo === 'MAO_LEVANTADA'
-                                ? (b.maoLevantada !== undefined ? Boolean(b.maoLevantada) : b.texto !== 'ABAIXADA')
-                                : Boolean(p.maoLevantada),
-                            ultimoSinalMs: agoraMs
+        if (b.salaCodigo) {
+            await executarComLockLive(b.salaCodigo, async () => {
+                const live = await db.collection('workspace_video_lives').findOne({ codigoSala: b.salaCodigo, escolaId, ativa: true });
+                if (!live) return;
+
+                const agoraMs = Date.now();
+                const updates = {};
+
+                if (subtipo === 'PROJETAR_LOUSA') {
+                    updates.lousaProjetada = Boolean(b.lousaAtiva);
+                } else if (subtipo === 'ENQUETE_NOVA' && b.enquete) {
+                    const opcoesLimpas = (Array.isArray(b.enquete.opcoes) ? b.enquete.opcoes : [])
+                        .map(t => String(t || '').trim())
+                        .filter(Boolean)
+                        .slice(0, 4);
+                    if (opcoesLimpas.length >= 2) {
+                        enqueteAtualizada = {
+                            id: 'poll_' + crypto.randomUUID(),
+                            pergunta: String(b.enquete.pergunta || 'Enquete Rápida').trim(),
+                            opcoes: opcoesLimpas,
+                            votos: {},
+                            criadaPor: b.autorNome || 'Professor',
+                            criadaEm: new Date(agoraMs).toISOString()
                         };
-                    });
+                        updates.enqueteAtiva = enqueteAtualizada;
+                    }
+                } else if (subtipo === 'ENQUETE_VOTO' && live.enqueteAtiva) {
+                    const idxOp = parseInt(b.opcaoIndex, 10);
+                    const uidVoto = String(req.userId || autorIdSeguro);
+                    if (!isNaN(idxOp) && idxOp >= 0 && idxOp < (live.enqueteAtiva.opcoes || []).length && uidVoto) {
+                        enqueteAtualizada = {
+                            ...live.enqueteAtiva,
+                            votos: { ...(live.enqueteAtiva.votos || {}), [uidVoto]: idxOp }
+                        };
+                        updates.enqueteAtiva = enqueteAtualizada;
+                    }
+                } else if (subtipo === 'ENQUETE_ENCERRAR') {
+                    enqueteAtualizada = null;
+                    updates.enqueteAtiva = null;
+                } else if (subtipo === 'REMOVER_ALUNO' && b.alvoId) {
+                    const alvoStr = String(b.alvoId).trim();
+                    updates.participantesAtivos = limparParticipantesExpirados(live.participantesAtivos, agoraMs)
+                        .filter(p => String(p.userId) !== alvoStr && String(p.peerId) !== alvoStr);
+                    updates.alunosAutorizados = (live.alunosAutorizados || []).map(String).filter(id => id !== alvoStr);
+                    updates.alunosConvidados = (live.alunosConvidados || []).map(String).filter(id => id !== alvoStr);
+                } else if (subtipo === 'SILENCIAR_TODOS') {
+                    updates.participantesAtivos = limparParticipantesExpirados(live.participantesAtivos, agoraMs)
+                        .map(p => (p.role === 'professor' ? p : { ...p, micAtivo: false }));
+                } else if (['STATUS_MIC', 'STATUS_CAM', 'MAO_LEVANTADA', 'SAIU_ALUNO'].includes(subtipo)) {
+                    let lista = limparParticipantesExpirados(live.participantesAtivos, agoraMs);
+                    const peerIdStr = String(b.peerId || '').trim();
+                    const nomeNorm = normalizarTexto(b.autorNome || b.nome || '');
+
+                    if (subtipo === 'SAIU_ALUNO') {
+                        lista = lista.filter(p =>
+                            !(autorIdSeguro && String(p.userId) === autorIdSeguro) &&
+                            !(peerIdStr && String(p.peerId) === peerIdStr) &&
+                            !(nomeNorm && !autorIdSeguro && !peerIdStr && normalizarTexto(p.nome) === nomeNorm)
+                        );
+                    } else {
+                        lista = lista.map(p => {
+                            const mesmo = (autorIdSeguro && String(p.userId) === autorIdSeguro) ||
+                                          (peerIdStr && String(p.peerId) === peerIdStr) ||
+                                          (nomeNorm && !autorIdSeguro && !peerIdStr && normalizarTexto(p.nome) === nomeNorm);
+                            if (!mesmo) return p;
+                            return {
+                                ...p,
+                                micAtivo: subtipo === 'STATUS_MIC' ? (b.texto === 'ATIVO' || Boolean(b.micAtivo)) : Boolean(p.micAtivo),
+                                camAtiva: subtipo === 'STATUS_CAM' ? (b.texto === 'ATIVA' || Boolean(b.camAtiva)) : Boolean(p.camAtiva),
+                                maoLevantada: subtipo === 'MAO_LEVANTADA'
+                                    ? (b.maoLevantada !== undefined ? Boolean(b.maoLevantada) : b.texto !== 'ABAIXADA')
+                                    : Boolean(p.maoLevantada),
+                                ultimoSinalMs: agoraMs
+                            };
+                        });
+                    }
+                    updates.participantesAtivos = lista;
                 }
 
-                await db.collection('workspace_video_lives').updateOne(
-                    { id: live.id, escolaId },
-                    { $set: { participantesAtivos: lista } }
-                );
-            }
+                if (Object.keys(updates).length > 0) {
+                    await db.collection('workspace_video_lives').updateOne(
+                        { id: live.id, escolaId },
+                        { $set: updates }
+                    );
+                }
+            });
         }
 
         if (global.workspaceStream) {
@@ -1186,29 +1321,32 @@ router.post('/live/evento', verificarToken, async (req, res) => {
                 type: 'VIDEO_LIVE_EVENTO',
                 id: b.id || ('ev_' + crypto.randomUUID()),
                 salaCodigo: b.salaCodigo || '',
-                subtipo: b.subtipo || 'CHAT',
-                autorId: String(req.userId || b.autorId || ''),
+                subtipo: subtipo,
+                autorId: autorIdSeguro,
                 autorNome: b.autorNome || req.usuarioNome || 'Participante',
                 autorRole: isProfEvento ? (b.autorRole || 'professor') : 'aluno',
+                alvoId: b.alvoId ? String(b.alvoId) : null,
+                alvoNome: b.alvoNome ? String(b.alvoNome) : null,
                 peerId: b.peerId || '',
                 texto: b.texto || '',
                 emoji: b.emoji || '',
+                enquete: enqueteAtualizada,
                 lousaAtiva: Boolean(b.lousaAtiva),
                 micAtivo: Boolean(b.micAtivo),
                 camAtiva: Boolean(b.camAtiva),
-                maoLevantada: b.maoLevantada !== undefined ? Boolean(b.maoLevantada) : (b.subtipo === 'MAO_LEVANTADA' && b.texto !== 'ABAIXADA'),
+                maoLevantada: b.maoLevantada !== undefined ? Boolean(b.maoLevantada) : (subtipo === 'MAO_LEVANTADA' && b.texto !== 'ABAIXADA'),
                 horario: new Date().toISOString(),
                 escolaId: escolaId
             });
         }
 
-        res.status(200).json({ success: true });
+        res.status(200).json({ success: true, enquete: enqueteAtualizada });
     } catch (error) {
         res.status(500).json({ error: 'Erro ao transmitir evento na live.' });
     }
 });
 
-// 👥 REGISTO OFICIAL DE PRESENÇA NA SALA AO VIVO (ISOLADO POR ESCOLA)
+// 👥 REGISTO OFICIAL DE PRESENÇA COM LOCK E CONTADOR DE PERMANÊNCIA NO HISTÓRICO
 router.post('/live/presenca', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
@@ -1220,72 +1358,98 @@ router.post('/live/presenca', verificarToken, async (req, res) => {
         const nome = String(b.nome || 'Participante').trim();
         const isProfPresenca = await verificarSeEhProfessorOuGestor(db, req);
         const role = isProfPresenca ? String(b.role || 'professor').toLowerCase() : 'aluno';
+        const chaveLock = String(b.codigoSala || b.liveId || escolaId);
 
-        const live = await db.collection('workspace_video_lives').findOne({
-            escolaId,
-            $or: [
-                ...(b.liveId ? [{ id: b.liveId }] : []),
-                ...(b.codigoSala ? [{ codigoSala: b.codigoSala }] : []),
-                { ativa: true }
-            ]
-        });
+        const resultado = await executarComLockLive(chaveLock, async () => {
+            const live = await db.collection('workspace_video_lives').findOne({
+                escolaId,
+                $or: [
+                    ...(b.liveId ? [{ id: b.liveId }] : []),
+                    ...(b.codigoSala ? [{ codigoSala: b.codigoSala }] : []),
+                    { ativa: true }
+                ]
+            });
 
-        if (!live || !live.ativa) {
-            return res.status(200).json({ success: false, participantes: [] });
-        }
+            if (!live || !live.ativa) {
+                return { ok: false, participantes: [] };
+            }
 
-        const agoraMs = Date.now();
-        const listaAnterior = Array.isArray(live.participantesAtivos) ? live.participantesAtivos : [];
-        let participantes = limparParticipantesExpirados(listaAnterior, agoraMs);
-        const houveExpiracao = participantes.length !== listaAnterior.length;
+            const agoraMs = Date.now();
+            const agoraIso = new Date(agoraMs).toISOString();
+            const listaAnterior = Array.isArray(live.participantesAtivos) ? live.participantesAtivos : [];
+            let participantes = limparParticipantesExpirados(listaAnterior, agoraMs);
+            const houveExpiracao = participantes.length !== listaAnterior.length;
+            const historicoPresenca = (live.historicoPresenca && typeof live.historicoPresenca === 'object')
+                ? { ...live.historicoPresenca }
+                : {};
 
-        const mesmoParticipante = (p) => {
-            if (userId && p.userId && String(p.userId) === userId) return true;
-            if (peerId && p.peerId && String(p.peerId) === peerId) return true;
-            return false;
-        };
-
-        if (acao === 'sair') {
-            participantes = participantes.filter(p => !mesmoParticipante(p));
-        } else if (peerId) {
-            const existente = participantes.find(mesmoParticipante);
-            const registroAtualizado = {
-                userId: userId || peerId,
-                peerId: peerId,
-                nome: nome,
-                role: role,
-                micAtivo: b.micAtivo !== undefined ? Boolean(b.micAtivo) : Boolean(existente?.micAtivo),
-                camAtiva: b.camAtiva !== undefined ? Boolean(b.camAtiva) : Boolean(existente?.camAtiva),
-                maoLevantada: b.maoLevantada !== undefined ? Boolean(b.maoLevantada) : Boolean(existente?.maoLevantada),
-                entrouEm: existente?.entrouEm || new Date(agoraMs).toISOString(),
-                ultimoSinalMs: agoraMs
+            const mesmoParticipante = (p) => {
+                if (userId && p.userId && String(p.userId) === userId) return true;
+                if (peerId && p.peerId && String(p.peerId) === peerId) return true;
+                return false;
             };
 
-            participantes = participantes.filter(p => !mesmoParticipante(p));
-            participantes.push(registroAtualizado);
-        }
+            const chaveHist = String(userId || peerId).replace(/\./g, '_');
+            const regAntigo = historicoPresenca[chaveHist];
+            const existente = participantes.find(mesmoParticipante);
+            const deltaSeg = (existente && existente.ultimoSinalMs)
+                ? Math.min(60, Math.max(0, Math.round((agoraMs - Number(existente.ultimoSinalMs)) / 1000)))
+                : 0;
 
-        await db.collection('workspace_video_lives').updateOne(
-            { id: live.id, escolaId },
-            { $set: { participantesAtivos: participantes } }
-        );
+            if (chaveHist) {
+                historicoPresenca[chaveHist] = {
+                    userId: userId || peerId,
+                    nome: nome,
+                    role: role,
+                    entrouEm: regAntigo?.entrouEm || existente?.entrouEm || agoraIso,
+                    ultimaVezEm: agoraIso,
+                    tempoTotalSeg: (Number(regAntigo?.tempoTotalSeg) || 0) + deltaSeg
+                };
+            }
 
-        const deveNotificarSala = (acao !== 'heartbeat') || houveExpiracao;
-        if (deveNotificarSala && global.workspaceStream) {
-            global.workspaceStream.emit('evento_realtime', {
-                type: 'VIDEO_LIVE_EVENTO',
-                subtipo: 'LISTA_PARTICIPANTES',
-                salaCodigo: live.codigoSala,
-                liveId: live.id,
-                acao: acao,
-                atorUserId: userId,
-                atorPeerId: peerId,
-                participantes: participantes,
-                escolaId: escolaId
-            });
-        }
+            if (acao === 'sair') {
+                participantes = participantes.filter(p => !mesmoParticipante(p));
+            } else if (peerId) {
+                const registroAtualizado = {
+                    userId: userId || peerId,
+                    peerId: peerId,
+                    nome: nome,
+                    role: role,
+                    micAtivo: b.micAtivo !== undefined ? Boolean(b.micAtivo) : Boolean(existente?.micAtivo),
+                    camAtiva: b.camAtiva !== undefined ? Boolean(b.camAtiva) : Boolean(existente?.camAtiva),
+                    maoLevantada: b.maoLevantada !== undefined ? Boolean(b.maoLevantada) : Boolean(existente?.maoLevantada),
+                    entrouEm: existente?.entrouEm || agoraIso,
+                    ultimoSinalMs: agoraMs
+                };
 
-        res.status(200).json({ success: true, participantes });
+                participantes = participantes.filter(p => !mesmoParticipante(p));
+                participantes.push(registroAtualizado);
+            }
+
+            await db.collection('workspace_video_lives').updateOne(
+                { id: live.id, escolaId },
+                { $set: { participantesAtivos: participantes, historicoPresenca } }
+            );
+
+            const deveNotificarSala = (acao !== 'heartbeat') || houveExpiracao;
+            if (deveNotificarSala && global.workspaceStream) {
+                global.workspaceStream.emit('evento_realtime', {
+                    type: 'VIDEO_LIVE_EVENTO',
+                    subtipo: 'LISTA_PARTICIPANTES',
+                    salaCodigo: live.codigoSala,
+                    liveId: live.id,
+                    acao: acao,
+                    atorUserId: userId,
+                    atorPeerId: peerId,
+                    participantes: participantes,
+                    escolaId: escolaId
+                });
+            }
+
+            return { ok: true, participantes };
+        });
+
+        res.status(200).json({ success: resultado.ok, participantes: resultado.participantes });
     } catch (error) {
         res.status(500).json({ success: false, error: 'Erro ao atualizar presença na live.' });
     }
