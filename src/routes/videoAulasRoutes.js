@@ -1330,6 +1330,7 @@ router.post('/live/evento', verificarToken, async (req, res) => {
                 peerId: b.peerId || '',
                 texto: b.texto || '',
                 emoji: b.emoji || '',
+                imagemUrl: (b.imagemUrl && /^(https?:\/\/|\/)/i.test(String(b.imagemUrl).trim())) ? String(b.imagemUrl).trim() : null,
                 enquete: enqueteAtualizada,
                 lousaAtiva: Boolean(b.lousaAtiva),
                 micAtivo: Boolean(b.micAtivo),
