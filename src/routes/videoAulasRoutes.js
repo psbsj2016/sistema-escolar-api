@@ -415,6 +415,16 @@ router.get('/catalogo', verificarToken, async (req, res) => {
             videos = todosVideosEscola.filter(v => itemLiberadoParaTurmasDoAluno(v, minhasTurmasNorm));
         }
 
+        // 🔒 Privacidade do Caderno: entrega apenas a anotação do próprio usuário e oculta as dos colegas
+        const chaveAnotacaoUser = String(userId || '').replace(/\./g, '_');
+        videos = videos.map(v => {
+            const { anotacoesPorAluno, ...restoVideo } = v;
+            const minhaNota = (chaveAnotacaoUser && anotacoesPorAluno && anotacoesPorAluno[chaveAnotacaoUser])
+                ? String(anotacoesPorAluno[chaveAnotacaoUser].texto || '')
+                : '';
+            return { ...restoVideo, minhaAnotacao: minhaNota };
+        });
+
         const mapaAssuntos = {};
         videos.forEach(v => {
             const nomeAssunto = String(v.assunto || 'Aulas Gerais').trim();
@@ -518,6 +528,7 @@ router.post('/videos', verificarToken, async (req, res) => {
             likes: [],
             concluidosPor: [],
             progressoPorAluno: {},
+            anotacoesPorAluno: {},
             comentarios: [],
             dataCriacao: new Date().toISOString()
         };
@@ -649,7 +660,7 @@ router.post('/videos/:id/interagir', verificarToken, async (req, res) => {
         const db = await connectDB();
         const escolaId = obterEscolaIdSeguro(req);
         const videoId = req.params.id;
-        const { acao, autorNome, textoComentario, comentarioId, tempoAtual, duracaoTotal } = req.body || {};
+        const { acao, autorNome, textoComentario, comentarioId, tempoAtual, duracaoTotal, textoAnotacao } = req.body || {};
         const userId = String(req.userId || req.body?.userId || '').trim();
         const isProf = await verificarSeEhProfessorOuGestor(db, req);
 
@@ -670,6 +681,15 @@ router.post('/videos/:id/interagir', verificarToken, async (req, res) => {
             if (dur > 0 && !video.duracaoSegundos) updateObj.duracaoSegundos = dur;
             await db.collection('workspace_video_aulas').updateOne({ id: videoId, escolaId }, { $set: updateObj });
             return res.status(200).json({ success: true, seg, duracao: dur });
+        }
+        if (acao === 'anotacao' && userId) {
+            const textoLimpo = String(textoAnotacao || '').slice(0, 8000);
+            const chave = `anotacoesPorAluno.${userId.replace(/\./g, '_')}`;
+            await db.collection('workspace_video_aulas').updateOne(
+                { id: videoId, escolaId },
+                { $set: { [chave]: { texto: textoLimpo, atualizadoEm: new Date().toISOString() } } }
+            );
+            return res.status(200).json({ success: true, minhaAnotacao: textoLimpo });
         }
         if (acao === 'like' && userId) {
             let likes = Array.isArray(video.likes) ? [...video.likes] : [];
@@ -751,6 +771,10 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
             pedidosEntrada: [],
             historicoPresenca: {},
             enqueteAtiva: null,
+            chatMensagens: [],
+            mensagemFixada: null,
+            cronometroAtivo: null,
+            faixaDestaque: null,
             duracaoMaximaHoras: 4,
             criadaEm: agoraIso,
             inicioUsoEm: null,
@@ -912,6 +936,12 @@ router.post('/live/iniciar', verificarToken, async (req, res) => {
                 alunosAutorizados: [],
                 pedidosEntrada: [],
                 participantesAtivos: [],
+                historicoPresenca: {},
+                enqueteAtiva: null,
+                chatMensagens: [],
+                mensagemFixada: null,
+                cronometroAtivo: null,
+                faixaDestaque: null,
                 duracaoMaximaHoras: 4,
                 criadaEm: agoraIso,
                 inicioUsoEm: agoraIso,
@@ -1097,7 +1127,7 @@ router.post('/live/responder-entrada', verificarToken, async (req, res) => {
     }
 });
 
-// ⏹️ Encerra a Sala Ao Vivo (estritamente desta escola!)
+// ⏹️ Encerra a Sala Ao Vivo e devolve o Resumo Pós-Live (duração, presença e chat)
 router.post('/live/encerrar', verificarToken, async (req, res) => {
     try {
         const db = await connectDB();
@@ -1106,18 +1136,45 @@ router.post('/live/encerrar', verificarToken, async (req, res) => {
 
         const escolaId = obterEscolaIdSeguro(req);
         const { liveId } = req.body || {};
-        const agoraIso = new Date().toISOString();
+        const agoraMs = Date.now();
+        const agoraIso = new Date(agoraMs).toISOString();
+
+        const filtroBusca = liveId ? { id: liveId, escolaId } : { escolaId, ativa: true };
+        const liveAlvo = await db.collection('workspace_video_lives').findOne(filtroBusca);
 
         if (liveId) {
             await db.collection('workspace_video_lives').updateOne(
                 { id: liveId, escolaId },
-                { $set: { ativa: false, encerradaEm: agoraIso, pedidosEntrada: [], participantesAtivos: [] } }
+                { $set: { ativa: false, encerradaEm: agoraIso, pedidosEntrada: [], participantesAtivos: [], cronometroAtivo: null, faixaDestaque: null } }
             );
         } else {
             await db.collection('workspace_video_lives').updateMany(
                 { escolaId, ativa: true },
-                { $set: { ativa: false, encerradaEm: agoraIso, pedidosEntrada: [], participantesAtivos: [] } }
+                { $set: { ativa: false, encerradaEm: agoraIso, pedidosEntrada: [], participantesAtivos: [], cronometroAtivo: null, faixaDestaque: null } }
             );
+        }
+
+        let resumo = null;
+        if (liveAlvo) {
+            const inicioRef = liveAlvo.inicioUsoEm || liveAlvo.iniciadaEm || liveAlvo.criadaEm || agoraIso;
+            const inicioMs = new Date(inicioRef).getTime();
+            const duracaoSeg = isNaN(inicioMs) ? 0 : Math.max(0, Math.floor((agoraMs - inicioMs) / 1000));
+            const presencaLista = (liveAlvo.historicoPresenca && typeof liveAlvo.historicoPresenca === 'object')
+                ? Object.values(liveAlvo.historicoPresenca).sort((a, b) => (b.tempoTotalSeg || 0) - (a.tempoTotalSeg || 0))
+                : [];
+            const chatMensagens = Array.isArray(liveAlvo.chatMensagens) ? liveAlvo.chatMensagens : [];
+            resumo = {
+                id: liveAlvo.id,
+                titulo: liveAlvo.titulo || 'Aula Ao Vivo',
+                destinoNome: liveAlvo.destinoNome || 'Todas as Turmas',
+                iniciadaEm: inicioRef,
+                encerradaEm: agoraIso,
+                duracaoSeg,
+                totalParticipantes: presencaLista.length,
+                presencaLista,
+                totalMensagensChat: chatMensagens.length,
+                chatMensagens
+            };
         }
 
         if (global.workspaceStream) {
@@ -1129,7 +1186,7 @@ router.post('/live/encerrar', verificarToken, async (req, res) => {
             });
         }
 
-        res.status(200).json({ success: true, encerradaEm: agoraIso });
+        res.status(200).json({ success: true, encerradaEm: agoraIso, resumo });
     } catch (error) {
         res.status(500).json({ error: 'Erro ao encerrar transmissão.' });
     }
@@ -1208,7 +1265,7 @@ router.get('/live/acesso/:token', verificarToken, async (req, res) => {
 });
 
 // ============================================================================
-// 6. CANAL EM TEMPO REAL (MODERAÇÃO, ENQUETE RELÂMPAGO, CHAT, REAÇÕES E PRESENÇA)
+// 6. CANAL EM TEMPO REAL (CHAT PERSISTENTE, FIXAR, REAÇÕES, CRONÔMETRO, FAIXA, MODERAÇÃO E ENQUETE)
 // ============================================================================
 router.post('/live/evento', verificarToken, async (req, res) => {
     try {
@@ -1219,14 +1276,33 @@ router.post('/live/evento', verificarToken, async (req, res) => {
         const isProfEvento = await verificarSeEhProfessorOuGestor(db, req);
         const subtipo = String(b.subtipo || 'CHAT').trim();
         const eventosExclusivosProf = new Set([
-            'PROJETAR_LOUSA', 'SILENCIAR_TODOS', 'SILENCIAR_ALUNO', 'REMOVER_ALUNO', 'ENQUETE_NOVA', 'ENQUETE_ENCERRAR'
+            'PROJETAR_LOUSA', 'SILENCIAR_TODOS', 'SILENCIAR_ALUNO', 'REMOVER_ALUNO',
+            'ENQUETE_NOVA', 'ENQUETE_ENCERRAR', 'CHAT_FIXAR', 'TIMER_LIVE',
+            'FAIXA_DESTAQUE', 'ABAIXAR_TODAS_MAOS'
         ]);
         if (eventosExclusivosProf.has(subtipo) && !isProfEvento) {
             return res.status(403).json({ error: 'Ação restrita ao Professor ou Gestor.' });
         }
 
         const autorIdSeguro = (isProfEvento && b.autorId) ? String(b.autorId).trim() : String(req.userId || '').trim();
+        const autorNomeLimpo = b.autorNome || req.usuarioNome || 'Participante';
+        const autorRoleFinal = isProfEvento ? (b.autorRole || 'professor') : 'aluno';
+        const imagemUrlLimpa = (b.imagemUrl && /^(https?:\/\/|\/)/i.test(String(b.imagemUrl).trim()))
+            ? String(b.imagemUrl).trim()
+            : null;
+        const replyToLimpo = (b.replyTo && typeof b.replyTo === 'object') ? {
+            id: String(b.replyTo.id || '').slice(0, 80),
+            autorNome: String(b.replyTo.autorNome || '').slice(0, 80),
+            texto: String(b.replyTo.texto || '').slice(0, 140),
+            temImagem: Boolean(b.replyTo.temImagem)
+        } : null;
+
+        const eventoIdFinal = b.id || ('ev_' + crypto.randomUUID());
         let enqueteAtualizada = b.enquete || null;
+        let mensagemFixadaFinal = b.mensagemFixada || null;
+        let cronometroFinal = b.cronometro || null;
+        let faixaFinal = b.faixa || null;
+        let reacoesMsgFinal = null;
 
         if (b.salaCodigo) {
             await executarComLockLive(b.salaCodigo, async () => {
@@ -1234,9 +1310,94 @@ router.post('/live/evento', verificarToken, async (req, res) => {
                 if (!live) return;
 
                 const agoraMs = Date.now();
+                const agoraIso = new Date(agoraMs).toISOString();
                 const updates = {};
 
-                if (subtipo === 'PROJETAR_LOUSA') {
+                if (subtipo === 'CHAT') {
+                    const txtLimpo = String(b.texto || '').trim().slice(0, 2000);
+                    if (txtLimpo || imagemUrlLimpa) {
+                        const listaChat = Array.isArray(live.chatMensagens) ? [...live.chatMensagens] : [];
+                        if (!listaChat.some(m => String(m.id) === String(eventoIdFinal))) {
+                            listaChat.push({
+                                id: eventoIdFinal,
+                                autorId: autorIdSeguro,
+                                autorNome: autorNomeLimpo,
+                                autorRole: autorRoleFinal,
+                                texto: txtLimpo,
+                                imagemUrl: imagemUrlLimpa,
+                                replyTo: replyToLimpo,
+                                reacoes: {},
+                                horario: agoraIso
+                            });
+                            updates.chatMensagens = listaChat.slice(-200);
+                        }
+                    }
+                } else if (subtipo === 'CHAT_REACAO' && b.msgId && b.emoji) {
+                    const msgIdAlvo = String(b.msgId).trim();
+                    const emojiAlvo = String(b.emoji).trim().slice(0, 8);
+                    const uidReacao = String(req.userId || autorIdSeguro);
+                    const listaChat = Array.isArray(live.chatMensagens) ? [...live.chatMensagens] : [];
+                    const idx = listaChat.findIndex(m => String(m.id) === msgIdAlvo);
+                    if (idx !== -1 && uidReacao) {
+                        const reacoes = { ...(listaChat[idx].reacoes || {}) };
+                        const listaAtual = Array.isArray(reacoes[emojiAlvo]) ? [...reacoes[emojiAlvo]] : [];
+                        if (listaAtual.includes(uidReacao)) {
+                            const filtrada = listaAtual.filter(id => id !== uidReacao);
+                            if (filtrada.length > 0) reacoes[emojiAlvo] = filtrada;
+                            else delete reacoes[emojiAlvo];
+                        } else {
+                            listaAtual.push(uidReacao);
+                            reacoes[emojiAlvo] = listaAtual;
+                        }
+                        listaChat[idx] = { ...listaChat[idx], reacoes };
+                        reacoesMsgFinal = reacoes;
+                        updates.chatMensagens = listaChat;
+                    }
+                } else if (subtipo === 'CHAT_FIXAR') {
+                    if (b.mensagemFixada && (b.mensagemFixada.texto || b.mensagemFixada.imagemUrl)) {
+                        mensagemFixadaFinal = {
+                            id: String(b.mensagemFixada.id || ('pin_' + agoraMs)),
+                            autorNome: String(b.mensagemFixada.autorNome || autorNomeLimpo).slice(0, 80),
+                            texto: String(b.mensagemFixada.texto || '').slice(0, 300),
+                            imagemUrl: (b.mensagemFixada.imagemUrl && /^(https?:\/\/|\/)/i.test(String(b.mensagemFixada.imagemUrl)))
+                                ? String(b.mensagemFixada.imagemUrl)
+                                : null,
+                            fixadaEm: agoraIso
+                        };
+                    } else {
+                        mensagemFixadaFinal = null;
+                    }
+                    updates.mensagemFixada = mensagemFixadaFinal;
+                } else if (subtipo === 'TIMER_LIVE') {
+                    if (b.cronometro && Number(b.cronometro.duracaoSeg) > 0) {
+                        const durSeg = Math.min(7200, Math.max(5, Math.floor(Number(b.cronometro.duracaoSeg))));
+                        cronometroFinal = {
+                            id: 'tmr_' + agoraMs,
+                            titulo: String(b.cronometro.titulo || 'Atividade Cronometrada').trim().slice(0, 80),
+                            duracaoSeg: durSeg,
+                            terminaEmMs: agoraMs + (durSeg * 1000),
+                            criadoPor: autorNomeLimpo
+                        };
+                    } else {
+                        cronometroFinal = null;
+                    }
+                    updates.cronometroAtivo = cronometroFinal;
+                } else if (subtipo === 'FAIXA_DESTAQUE') {
+                    const txtFaixa = String(b.faixa?.texto || '').trim().slice(0, 260);
+                    if (txtFaixa) {
+                        faixaFinal = {
+                            texto: txtFaixa,
+                            subtitulo: String(b.faixa?.subtitulo || '').trim().slice(0, 140),
+                            atualizadaEm: agoraIso
+                        };
+                    } else {
+                        faixaFinal = null;
+                    }
+                    updates.faixaDestaque = faixaFinal;
+                } else if (subtipo === 'ABAIXAR_TODAS_MAOS') {
+                    updates.participantesAtivos = limparParticipantesExpirados(live.participantesAtivos, agoraMs)
+                        .map(p => ({ ...p, maoLevantada: false }));
+                } else if (subtipo === 'PROJETAR_LOUSA') {
                     updates.lousaProjetada = Boolean(b.lousaAtiva);
                 } else if (subtipo === 'ENQUETE_NOVA' && b.enquete) {
                     const opcoesLimpas = (Array.isArray(b.enquete.opcoes) ? b.enquete.opcoes : [])
@@ -1249,8 +1410,8 @@ router.post('/live/evento', verificarToken, async (req, res) => {
                             pergunta: String(b.enquete.pergunta || 'Enquete Rápida').trim(),
                             opcoes: opcoesLimpas,
                             votos: {},
-                            criadaPor: b.autorNome || 'Professor',
-                            criadaEm: new Date(agoraMs).toISOString()
+                            criadaPor: autorNomeLimpo,
+                            criadaEm: agoraIso
                         };
                         updates.enqueteAtiva = enqueteAtualizada;
                     }
@@ -1319,18 +1480,24 @@ router.post('/live/evento', verificarToken, async (req, res) => {
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
                 type: 'VIDEO_LIVE_EVENTO',
-                id: b.id || ('ev_' + crypto.randomUUID()),
+                id: eventoIdFinal,
                 salaCodigo: b.salaCodigo || '',
                 subtipo: subtipo,
                 autorId: autorIdSeguro,
-                autorNome: b.autorNome || req.usuarioNome || 'Participante',
-                autorRole: isProfEvento ? (b.autorRole || 'professor') : 'aluno',
+                autorNome: autorNomeLimpo,
+                autorRole: autorRoleFinal,
                 alvoId: b.alvoId ? String(b.alvoId) : null,
                 alvoNome: b.alvoNome ? String(b.alvoNome) : null,
                 peerId: b.peerId || '',
                 texto: b.texto || '',
                 emoji: b.emoji || '',
-                imagemUrl: (b.imagemUrl && /^(https?:\/\/|\/)/i.test(String(b.imagemUrl).trim())) ? String(b.imagemUrl).trim() : null,
+                msgId: b.msgId ? String(b.msgId) : null,
+                replyTo: replyToLimpo,
+                reacoesAtualizadas: reacoesMsgFinal,
+                mensagemFixada: mensagemFixadaFinal,
+                cronometroAtivo: cronometroFinal,
+                faixaDestaque: faixaFinal,
+                imagemUrl: imagemUrlLimpa,
                 enquete: enqueteAtualizada,
                 lousaAtiva: Boolean(b.lousaAtiva),
                 micAtivo: Boolean(b.micAtivo),
@@ -1341,7 +1508,14 @@ router.post('/live/evento', verificarToken, async (req, res) => {
             });
         }
 
-        res.status(200).json({ success: true, enquete: enqueteAtualizada });
+        res.status(200).json({
+            success: true,
+            enquete: enqueteAtualizada,
+            reacoes: reacoesMsgFinal,
+            mensagemFixada: mensagemFixadaFinal,
+            cronometroAtivo: cronometroFinal,
+            faixaDestaque: faixaFinal
+        });
     } catch (error) {
         res.status(500).json({ error: 'Erro ao transmitir evento na live.' });
     }
