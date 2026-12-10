@@ -481,6 +481,7 @@ router.post('/posts', verificarToken, async (req, res) => {
             categoria: categoria || 'normal',
             texto: texto || '',
             anexos: Array.isArray(anexos) ? anexos : [],
+            fixado: false,
             dataCriacao: new Date().toISOString(),
             comentarios: [],
             likes: [],
@@ -524,7 +525,14 @@ router.get('/posts', verificarToken, async (req, res) => {
             }
         }
 
-        const posts = await database.collection('workspace_posts').find(filtro).sort({ fixado: -1, dataCriacao: -1 }).limit(50).toArray();
+        // Apenas fixado === true sobe ao topo; fixado: false e posts antigos sem o campo seguem 100% a dataCriacao
+        const posts = await database.collection('workspace_posts').aggregate([
+            { $match: filtro },
+            { $addFields: { _fixadoOrd: { $cond: [{ $eq: ['$fixado', true] }, 1, 0] } } },
+            { $sort: { _fixadoOrd: -1, dataCriacao: -1 } },
+            { $limit: 50 },
+            { $project: { _fixadoOrd: 0 } }
+        ]).toArray();
         res.status(200).json(posts);
     } catch (error) { res.status(500).json({ error: 'Erro ao carregar.' }); }
 });
