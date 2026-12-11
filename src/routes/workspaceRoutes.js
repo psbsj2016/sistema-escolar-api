@@ -2595,12 +2595,16 @@ router.put('/sala/workspace-lousa/status', verificarToken, exigirEquipeWS, async
     try {
         const { turmaId, ativa, recursos, desativarTodas } = req.body || {};
         const escolaFinal = obterEscolaWS(req);
+        const profIdAtual = String(req.userId || '').trim();
+        const filtroDonoProf = profIdAtual
+            ? { $or: [{ professorId: profIdAtual }, { professorId: null }, { professorId: { $exists: false } }] }
+            : {};
         const database = await connectDB();
         const agoraIso = new Date().toISOString();
 
         if (!turmaId || String(turmaId).toLowerCase() === 'nenhuma' || desativarTodas) {
             await database.collection('workspace_lousa_status').updateMany(
-                { escolaId: escolaFinal },
+                { escolaId: escolaFinal, ...filtroDonoProf },
                 { $set: { ativa: false, lousaAtiva: false, recursos: false, lousaRecursos: false, ativadaEm: null, atualizadoEm: agoraIso } }
             );
             if (global.workspaceStream) {
@@ -2622,7 +2626,7 @@ router.put('/sala/workspace-lousa/status', verificarToken, exigirEquipeWS, async
         const recursosAtivos = lousaAtiva ? !!recursos : false;
 
         await database.collection('workspace_lousa_status').updateMany(
-            { escolaId: escolaFinal, id: { $nin: chavesBusca } },
+            { escolaId: escolaFinal, id: { $nin: chavesBusca }, ...filtroDonoProf },
             { $set: { ativa: false, lousaAtiva: false, recursos: false, lousaRecursos: false, ativadaEm: null } }
         );
 
@@ -2642,7 +2646,7 @@ router.put('/sala/workspace-lousa/status', verificarToken, exigirEquipeWS, async
             ativadaEm,
             atualizadoEm: agoraIso,
             escolaId: escolaFinal,
-            professorId: req.userId || null
+            professorId: profIdAtual || null
         };
 
         await database.collection('workspace_lousa_status').updateOne(
@@ -2729,12 +2733,15 @@ router.get('/sala/workspace-lousa/status/:turmaId', verificarToken, async (req, 
                 if (contaUser?.login) criteriosAluno.push({ login: new RegExp(`^\\s*${escapeRegexWS(contaUser.login)}\\s*$`, 'i') });
                 if (contaUser?.nome) criteriosAluno.push({ nome: new RegExp(`^\\s*${escapeRegexWS(contaUser.nome)}\\s*$`, 'i') });
 
-                const fichaAluno = await database.collection('alunos').findOne({ escolaId, $or: criteriosAluno });
-                if (fichaAluno) {
-                    extrairTurmas(fichaAluno.turma);
-                    extrairTurmas(fichaAluno.turmaId);
-                    extrairTurmas(fichaAluno.turmas);
-                }
+                // Prioriza sempre fichas ATIVAS para evitar que matrícula antiga/cancelada bloqueie o aluno
+                const fichasTodas = await database.collection('alunos').find({ escolaId, $or: criteriosAluno }).toArray();
+                const fichasAtivas = fichasTodas.filter(ehAlunoAtivo);
+                const fichasUsadas = fichasAtivas.length > 0 ? fichasAtivas : fichasTodas;
+                fichasUsadas.forEach(ficha => {
+                    extrairTurmas(ficha.turma);
+                    extrairTurmas(ficha.turmaId);
+                    extrairTurmas(ficha.turmas);
+                });
             }
         }
 
@@ -2853,24 +2860,39 @@ router.get('/sala/workspace-lousa/dados/:turmaId', verificarToken, async (req, r
     } catch (e) { res.status(500).json({ success: false, records: [] }); }
 });
 
-// 🔴 CANAL LEVE DO LASER EM TEMPO REAL (ZERO ESCRITA NO MONGODB)
-router.post('/sala/workspace-lousa/laser/:turmaId', verificarToken, (req, res) => {
-    const turmaIdReq = String(req.params.turmaId || '').trim();
-    if (!turmaIdReq || turmaIdReq.toLowerCase() === 'nenhuma') return res.json({ success: true });
-    const { senderId, laserHead, laserTrail, activeScreenIndex, turmaNome } = req.body || {};
-    if (global.workspaceStream) {
-        global.workspaceStream.emit('evento_realtime', {
-            type: 'LOUSA_LASER_MOVE',
-            turmaId: turmaIdReq,
-            turmaNome: turmaNome || turmaIdReq,
-            senderId: senderId || null,
-            laserHead: laserHead || null,
-            laserTrail: Array.isArray(laserTrail) ? laserTrail.slice(-36) : [],
-            activeScreenIndex: Number(activeScreenIndex) || 0,
-            escolaId: obterEscolaWS(req)
-        });
-    }
-    res.json({ success: true });
+// 🔴 CANAL LEVE DO LASER EM TEMPO REAL (ZERO ESCRITA NO MONGODB + TRAVA DE PERMISSÃO)
+router.post('/sala/workspace-lousa/laser/:turmaId', verificarToken, async (req, res) => {
+    try {
+        const turmaIdReq = String(req.params.turmaId || '').trim();
+        if (!turmaIdReq || turmaIdReq.toLowerCase() === 'nenhuma') return res.json({ success: true });
+        const escolaId = obterEscolaWS(req);
+
+        if (!ehEquipeWS(req)) {
+            const db = await connectDB();
+            const { chavesBusca } = await resolverIdentidadeTurmaLousa(db, turmaIdReq, escolaId);
+            const st = await db.collection('workspace_lousa_status').findOne({
+                escolaId,
+                $or: [{ id: { $in: chavesBusca } }, { nome: { $in: chavesBusca } }],
+                $and: [{ $or: [{ ativa: true }, { lousaAtiva: true }] }, { $or: [{ recursos: true }, { lousaRecursos: true }] }]
+            });
+            if (!st) return res.status(403).json({ success: false });
+        }
+
+        const { senderId, laserHead, laserTrail, activeScreenIndex, turmaNome } = req.body || {};
+        if (global.workspaceStream) {
+            global.workspaceStream.emit('evento_realtime', {
+                type: 'LOUSA_LASER_MOVE',
+                turmaId: turmaIdReq,
+                turmaNome: turmaNome || turmaIdReq,
+                senderId: senderId || null,
+                laserHead: laserHead || null,
+                laserTrail: Array.isArray(laserTrail) ? laserTrail.slice(-36) : [],
+                activeScreenIndex: Number(activeScreenIndex) || 0,
+                escolaId
+            });
+        }
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ success: false }); }
 });
 
 // ============================================================================
