@@ -15,10 +15,10 @@ const r2Client = new S3Client({
 
 // 🛡️ Extensões seguras permitidas no bucket público (bloqueia .html, .svg, .js, executáveis)
 const EXTENSOES_PERMITIDAS = new Set([
-    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.csv',
+    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pps', '.ppsx', '.txt', '.csv',
     '.jpg', '.jpeg', '.png', '.webp', '.gif',
     '.mp3', '.wav', '.ogg', '.m4a', '.aac',
-    '.mp4', '.webm', '.mov', '.m4v',
+    '.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi',
     '.zip', '.rar'
 ]);
 

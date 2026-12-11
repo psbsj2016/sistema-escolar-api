@@ -70,6 +70,18 @@ function obterEscolaIdSeguro(req) {
     return String(req.escolaId || '').trim();
 }
 
+// 🎯 Busca estritamente a live solicitada por ID/código; só recorre a ativa:true quando não houver identificador
+function montarFiltroBuscaLive(escolaId, liveId, codigoSala, autorIdFallback = '') {
+    const criteriosId = [];
+    if (liveId) criteriosId.push({ id: String(liveId).trim() });
+    if (codigoSala) criteriosId.push({ codigoSala: String(codigoSala).trim() });
+    if (criteriosId.length > 0) {
+        return { escolaId, $or: criteriosId };
+    }
+    const autorLimpo = String(autorIdFallback || '').trim();
+    return autorLimpo ? { escolaId, ativa: true, autorId: autorLimpo } : { escolaId, ativa: true };
+}
+
 // 🔐 Gerador de Token Único Criptografado para Links Diretos de Live
 const gerarTokenLiveCriptografado = (escolaId, destino) => {
     const semente = `${escolaId}_${destino}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
@@ -415,14 +427,17 @@ router.get('/catalogo', verificarToken, async (req, res) => {
             videos = todosVideosEscola.filter(v => itemLiberadoParaTurmasDoAluno(v, minhasTurmasNorm));
         }
 
-        // 🔒 Privacidade do Caderno: entrega apenas a anotação do próprio usuário e oculta as dos colegas
-        const chaveAnotacaoUser = String(userId || '').replace(/\./g, '_');
+        // 🔒 Privacidade do Caderno e Progresso: entrega apenas os dados do próprio usuário
+        const chaveUserDoc = String(userId || '').replace(/\./g, '_');
         videos = videos.map(v => {
-            const { anotacoesPorAluno, ...restoVideo } = v;
-            const minhaNota = (chaveAnotacaoUser && anotacoesPorAluno && anotacoesPorAluno[chaveAnotacaoUser])
-                ? String(anotacoesPorAluno[chaveAnotacaoUser].texto || '')
+            const { anotacoesPorAluno, progressoPorAluno, ...restoVideo } = v;
+            const minhaNota = (chaveUserDoc && anotacoesPorAluno && anotacoesPorAluno[chaveUserDoc])
+                ? String(anotacoesPorAluno[chaveUserDoc].texto || '')
                 : '';
-            return { ...restoVideo, minhaAnotacao: minhaNota };
+            const meuProg = (chaveUserDoc && progressoPorAluno && progressoPorAluno[chaveUserDoc])
+                ? { [chaveUserDoc]: progressoPorAluno[chaveUserDoc] }
+                : {};
+            return { ...restoVideo, progressoPorAluno: meuProg, minhaAnotacao: minhaNota };
         });
 
         const mapaAssuntos = {};
@@ -447,7 +462,9 @@ router.get('/catalogo', verificarToken, async (req, res) => {
             .toArray();
 
         const liveAtivaParaUsuario = livesAtivas.find(lv => {
-            if (isGestorOuProf) return true;
+            if (isGestorOuProf) {
+                return !lv.autorId || String(lv.autorId) === userId;
+            }
             return itemLiberadoParaTurmasDoAluno(lv, minhasTurmasNorm, meusIdsVinculados);
         }) || null;
 
@@ -595,6 +612,12 @@ router.put('/videos/:id', verificarToken, async (req, res) => {
 
         if (b.urlVideo && String(b.urlVideo).trim()) {
             const novaUrl = String(b.urlVideo).trim();
+            if (existente.urlVideo && novaUrl !== existente.urlVideo) {
+                const publicIdAntigo = extrairPublicIdCloudinary(existente.urlVideo);
+                if (publicIdAntigo) {
+                    cloudinary.uploader.destroy(publicIdAntigo, { resource_type: 'video' }).catch(() => {});
+                }
+            }
             camposAtualizados.urlVideo = novaUrl;
             camposAtualizados.miniatura = b.miniatura || extrairMiniaturaYoutube(novaUrl) || existente.miniatura || null;
             if (b.duracaoSegundos !== undefined && Number(b.duracaoSegundos) > 0) {
@@ -784,7 +807,11 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
         await db.collection('workspace_video_lives').insertOne(registoLive);
 
         let sessaoSalaAcessos = null;
-        if (b.criarNaSalaAcessos && b.linkCompleto) {
+        const linkCompletoFinal = b.linkCompleto
+            ? String(b.linkCompleto).trim()
+            : (b.urlBaseWorkspace ? `${String(b.urlBaseWorkspace).trim()}#live-${tokenCriptografado}` : '');
+
+        if (b.criarNaSalaAcessos && linkCompletoFinal) {
             const dataParaSalaAcessos = dataAgendada || new Date(Date.now() + 3600000).toISOString().slice(0, 16);
             sessaoSalaAcessos = {
                 id: 'av_' + crypto.randomUUID(),
@@ -792,7 +819,7 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
                 tipo: 'online',
                 tempo: null,
                 dataAgendada: dataParaSalaAcessos,
-                linkSala: String(b.linkCompleto).trim(),
+                linkSala: linkCompletoFinal,
                 questoes: [],
                 instrucoes: '',
                 escolaId: escolaId,
@@ -981,14 +1008,9 @@ router.post('/live/pedir-entrada', verificarToken, async (req, res) => {
 
         if (!userId) return res.status(400).json({ error: 'Utilizador não identificado.' });
 
-        const live = await db.collection('workspace_video_lives').findOne({
-            escolaId,
-            $or: [
-                ...(liveId ? [{ id: liveId }] : []),
-                ...(codigoSala ? [{ codigoSala: codigoSala }] : []),
-                { ativa: true }
-            ]
-        });
+        const live = await db.collection('workspace_video_lives').findOne(
+            montarFiltroBuscaLive(escolaId, liveId, codigoSala)
+        );
 
         if (!live || !live.ativa) {
             return res.status(404).json({ success: false, error: 'Nenhuma transmissão ativa encontrada neste momento.' });
@@ -1061,14 +1083,9 @@ router.post('/live/responder-entrada', verificarToken, async (req, res) => {
 
         const escolaId = obterEscolaIdSeguro(req);
         const { liveId, codigoSala, alunoId, acao } = req.body || {};
-        const live = await db.collection('workspace_video_lives').findOne({
-            escolaId,
-            $or: [
-                ...(liveId ? [{ id: liveId }] : []),
-                ...(codigoSala ? [{ codigoSala: codigoSala }] : []),
-                { ativa: true }
-            ]
-        });
+        const live = await db.collection('workspace_video_lives').findOne(
+            montarFiltroBuscaLive(escolaId, liveId, codigoSala, req.userId)
+        );
 
         if (!live) return res.status(404).json({ error: 'Sala ao vivo não encontrada.' });
 
@@ -1139,17 +1156,20 @@ router.post('/live/encerrar', verificarToken, async (req, res) => {
         const agoraMs = Date.now();
         const agoraIso = new Date(agoraMs).toISOString();
 
-        const filtroBusca = liveId ? { id: liveId, escolaId } : { escolaId, ativa: true };
+        const autorIdAtual = String(req.userId || '').trim();
+        const filtroBusca = liveId
+            ? { id: liveId, escolaId }
+            : (autorIdAtual ? { escolaId, ativa: true, autorId: autorIdAtual } : { escolaId, ativa: true });
         const liveAlvo = await db.collection('workspace_video_lives').findOne(filtroBusca);
 
-        if (liveId) {
+        if (liveAlvo) {
             await db.collection('workspace_video_lives').updateOne(
-                { id: liveId, escolaId },
+                { id: liveAlvo.id, escolaId },
                 { $set: { ativa: false, encerradaEm: agoraIso, pedidosEntrada: [], participantesAtivos: [], cronometroAtivo: null, faixaDestaque: null } }
             );
         } else {
             await db.collection('workspace_video_lives').updateMany(
-                { escolaId, ativa: true },
+                filtroBusca,
                 { $set: { ativa: false, encerradaEm: agoraIso, pedidosEntrada: [], participantesAtivos: [], cronometroAtivo: null, faixaDestaque: null } }
             );
         }
@@ -1182,6 +1202,8 @@ router.post('/live/encerrar', verificarToken, async (req, res) => {
                 type: 'VIDEO_LIVE_STATUS',
                 ativa: false,
                 live: null,
+                liveId: liveAlvo?.id || liveId || null,
+                codigoSala: liveAlvo?.codigoSala || null,
                 escolaId: escolaId
             });
         }
@@ -1536,14 +1558,9 @@ router.post('/live/presenca', verificarToken, async (req, res) => {
         const chaveLock = String(b.codigoSala || b.liveId || escolaId);
 
         const resultado = await executarComLockLive(chaveLock, async () => {
-            const live = await db.collection('workspace_video_lives').findOne({
-                escolaId,
-                $or: [
-                    ...(b.liveId ? [{ id: b.liveId }] : []),
-                    ...(b.codigoSala ? [{ codigoSala: b.codigoSala }] : []),
-                    { ativa: true }
-                ]
-            });
+            const live = await db.collection('workspace_video_lives').findOne(
+                montarFiltroBuscaLive(escolaId, b.liveId, b.codigoSala)
+            );
 
             if (!live || !live.ativa) {
                 return { ok: false, participantes: [] };
@@ -1636,14 +1653,9 @@ router.get('/live/participantes', verificarToken, async (req, res) => {
         const db = await connectDB();
         const escolaId = obterEscolaIdSeguro(req);
         const { liveId, codigoSala } = req.query || {};
-        const live = await db.collection('workspace_video_lives').findOne({
-            escolaId,
-            $or: [
-                ...(liveId ? [{ id: liveId }] : []),
-                ...(codigoSala ? [{ codigoSala: codigoSala }] : []),
-                { ativa: true }
-            ]
-        });
+        const live = await db.collection('workspace_video_lives').findOne(
+            montarFiltroBuscaLive(escolaId, liveId, codigoSala)
+        );
 
         if (!live || !live.ativa) {
             return res.status(200).json({ success: true, participantes: [] });
@@ -1780,14 +1792,9 @@ router.post('/live/convidar-aluno', verificarToken, async (req, res) => {
             return res.status(400).json({ error: 'Selecione um aluno válido para convidar.' });
         }
 
-        const live = await db.collection('workspace_video_lives').findOne({
-            escolaId,
-            $or: [
-                ...(liveId ? [{ id: liveId }] : []),
-                ...(codigoSala ? [{ codigoSala: codigoSala }] : []),
-                { ativa: true }
-            ]
-        });
+        const live = await db.collection('workspace_video_lives').findOne(
+            montarFiltroBuscaLive(escolaId, liveId, codigoSala, req.userId)
+        );
 
         if (!live || !live.ativa) {
             return res.status(404).json({ error: 'Nenhuma aula ao vivo ativa encontrada neste momento.' });
