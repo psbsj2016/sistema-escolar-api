@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 const connectDB = require('../config/db');
 const webpush = require('web-push');
 
@@ -1350,6 +1351,356 @@ router.post('/webhook/resend', async (req, res) => {
         console.error('Erro no webhook do Resend:', e);
         res.status(200).json({ received: true });
     }
+});
+
+// ============================================================================
+// 🌐 ACESSO EXTERNO A LIVES (CAPTURA DE LEADS + VALIDADE DE 30 DIAS + SSE ISOLADO)
+// ============================================================================
+const isProductionPublic = process.env.NODE_ENV === 'production';
+
+async function validarLiveExternaPublica(database, tokenBruto) {
+    const tokenLimpo = String(tokenBruto || '').trim();
+    if (!tokenLimpo) return { status: 400, error: 'Link da aula inválido.' };
+
+    const live = await database.collection('workspace_video_lives').findOne({
+        tokenCriptografado: tokenLimpo
+    });
+    if (!live) {
+        return { status: 404, error: 'Link de aula ao vivo não encontrado.' };
+    }
+
+    const agoraMs = Date.now();
+    const expMs = live.linkExternoExpiraEm ? new Date(live.linkExternoExpiraEm).getTime() : 0;
+
+    if (live.linkExternoExpirado || (expMs > 0 && agoraMs > expMs)) {
+        if (live.aceitaExternos || !live.linkExternoExpirado) {
+            await database.collection('workspace_video_lives').updateOne(
+                { id: live.id, escolaId: live.escolaId },
+                {
+                    $set: {
+                        aceitaExternos: false,
+                        linkExternoExpirado: true,
+                        linkExternoInvalidadoEm: new Date(agoraMs).toISOString()
+                    }
+                }
+            ).catch(() => {});
+        }
+        return {
+            status: 410,
+            expirado: true,
+            error: 'Este link externo atingiu o prazo de 30 dias e não está mais ativo.'
+        };
+    }
+
+    if (!live.aceitaExternos) {
+        return {
+            status: 403,
+            restritoInterno: true,
+            error: 'Esta aula é exclusiva para alunos matriculados. Acesse com seu login no WorkSpace.'
+        };
+    }
+
+    return { ok: true, live };
+}
+
+function sanitizarLiveExternaParaGuest(live, guestId) {
+    if (!live) return null;
+    const gId = String(guestId || '');
+    const autorizados = Array.isArray(live.alunosAutorizados) ? live.alunosAutorizados.map(String) : [];
+    const pedidos = Array.isArray(live.pedidosEntrada) ? live.pedidosEntrada : [];
+    return {
+        id: live.id,
+        escolaId: live.escolaId,
+        titulo: live.titulo,
+        assunto: live.assunto,
+        destino: live.destino,
+        destinoNome: live.destinoNome,
+        professorNome: live.professorNome,
+        codigoSala: live.codigoSala,
+        tokenCriptografado: live.tokenCriptografado,
+        dataAgendada: live.dataAgendada || null,
+        ativa: Boolean(live.ativa),
+        lousaProjetada: Boolean(live.lousaProjetada),
+        aceitaExternos: Boolean(live.aceitaExternos),
+        linkExternoExpiraEm: live.linkExternoExpiraEm || null,
+        alunosAutorizados: autorizados.includes(gId) ? [gId] : [],
+        pedidosEntrada: pedidos.filter(p => String(p.userId) === gId),
+        enqueteAtiva: live.enqueteAtiva || null,
+        chatMensagens: Array.isArray(live.chatMensagens) ? live.chatMensagens : [],
+        mensagemFixada: live.mensagemFixada || null,
+        cronometroAtivo: live.cronometroAtivo || null,
+        faixaDestaque: live.faixaDestaque || null,
+        iniciadaEm: live.iniciadaEm || null,
+        inicioUsoEm: live.inicioUsoEm || null,
+        encerradaEm: live.encerradaEm || null
+    };
+}
+
+// 1. Consulta pública mínima da Live (título, escola, status e validade)
+router.get('/live/info/:token', async (req, res) => {
+    try {
+        const database = await connectDB();
+        const check = await validarLiveExternaPublica(database, req.params.token);
+        if (!check.ok) {
+            return res.status(check.status).json({
+                success: false,
+                expirado: Boolean(check.expirado),
+                restritoInterno: Boolean(check.restritoInterno),
+                error: check.error
+            });
+        }
+
+        const live = check.live;
+        const escola = live.escolaId
+            ? (await database.collection('escola').findOne(
+                { escolaId: live.escolaId },
+                { projection: { nome: 1, foto: 1, logoUrl: 1 } }
+            ) || {})
+            : {};
+
+        res.json({
+            success: true,
+            live: {
+                id: live.id,
+                titulo: live.titulo || 'Aula Ao Vivo',
+                professorNome: live.professorNome || 'Professor',
+                dataAgendada: live.dataAgendada || null,
+                ativa: Boolean(live.ativa),
+                encerrada: Boolean(!live.ativa && live.encerradaEm),
+                linkExternoExpiraEm: live.linkExternoExpiraEm || null
+            },
+            escola: {
+                nome: escola.nome || 'Instituição de Ensino',
+                logo: escola.logoUrl || escola.foto || ''
+            }
+        });
+    } catch (e) {
+        console.error('Erro em /public/live/info:', e);
+        res.status(500).json({ success: false, error: 'Erro ao consultar dados da transmissão.' });
+    }
+});
+
+// 2. Captura de Lead (Nome + E-mail + WhatsApp) e emissão de JWT restrito à Live
+router.post('/live/entrar-externo', async (req, res) => {
+    try {
+        const segredo = process.env.JWT_SECRET;
+        if (!segredo) return res.status(500).json({ success: false, error: 'Configuração de segurança ausente.' });
+
+        const { token, nome, email, whatsapp } = req.body || {};
+        const nomeLimpo = String(nome || '').trim().slice(0, 90);
+        const emailLimpo = String(email || '').trim().toLowerCase().slice(0, 140);
+        const whatsappLimpo = String(whatsapp || '').trim().slice(0, 30);
+        const whatsappDigitos = whatsappLimpo.replace(/\D/g, '');
+
+        if (nomeLimpo.length < 2) {
+            return res.status(400).json({ success: false, error: 'Informe seu nome completo.' });
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLimpo)) {
+            return res.status(400).json({ success: false, error: 'Informe um endereço de e-mail válido.' });
+        }
+        if (whatsappDigitos.length < 10 || whatsappDigitos.length > 15) {
+            return res.status(400).json({ success: false, error: 'Informe um número de WhatsApp válido com DDD.' });
+        }
+
+        const database = await connectDB();
+        const check = await validarLiveExternaPublica(database, token);
+        if (!check.ok) {
+            return res.status(check.status).json({
+                success: false,
+                expirado: Boolean(check.expirado),
+                restritoInterno: Boolean(check.restritoInterno),
+                error: check.error
+            });
+        }
+
+        const live = check.live;
+        const agoraIso = new Date().toISOString();
+        const ipReal = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+
+        // ID determinístico por Live + E-mail: se a pessoa cair ou atualizar, reconecta com o mesmo passe!
+        const guestId = 'lead_' + crypto.createHash('sha256').update(`${live.id}|${emailLimpo}`).digest('hex').slice(0, 16);
+
+        await database.collection('leads_lives').updateOne(
+            { escolaId: live.escolaId, liveId: live.id, email: emailLimpo },
+            {
+                $set: {
+                    nome: nomeLimpo,
+                    whatsapp: whatsappLimpo,
+                    whatsappDigitos,
+                    liveTitulo: live.titulo || 'Aula Ao Vivo',
+                    professorNome: live.professorNome || 'Professor',
+                    ultimaEntradaEm: agoraIso,
+                    ipUltimoAcesso: ipReal
+                },
+                $setOnInsert: {
+                    id: guestId,
+                    escolaId: live.escolaId,
+                    liveId: live.id,
+                    codigoSala: live.codigoSala,
+                    tokenLive: live.tokenCriptografado,
+                    email: emailLimpo,
+                    origem: 'link_externo_live',
+                    aprovadoNaPortaria: false,
+                    participou: false,
+                    criadoEm: agoraIso
+                },
+                $inc: { totalAcessos: 1 }
+            },
+            { upsert: true }
+        );
+
+        const msRestantes = live.linkExternoExpiraEm
+            ? Math.max(60 * 1000, new Date(live.linkExternoExpiraEm).getTime() - Date.now())
+            : (30 * 24 * 60 * 60 * 1000);
+        const expSeg = Math.min(30 * 24 * 60 * 60, Math.floor(msRestantes / 1000));
+
+        const guestJwt = jwt.sign(
+            {
+                id: guestId,
+                nome: nomeLimpo,
+                login: emailLimpo,
+                email: emailLimpo,
+                whatsapp: whatsappLimpo,
+                tipo: 'ConvidadoLive',
+                escolaId: live.escolaId,
+                liveId: live.id,
+                codigoSala: live.codigoSala,
+                tokenCriptografado: live.tokenCriptografado,
+                linkExpiraEm: live.linkExternoExpiraEm || null
+            },
+            segredo,
+            { expiresIn: expSeg }
+        );
+
+        res.cookie('token_convidado_live', guestJwt, {
+            httpOnly: true,
+            secure: isProductionPublic,
+            sameSite: 'lax',
+            maxAge: msRestantes,
+            path: '/'
+        });
+
+        res.json({
+            success: true,
+            guestToken: guestJwt,
+            guest: {
+                id: guestId,
+                nome: nomeLimpo,
+                email: emailLimpo,
+                whatsapp: whatsappLimpo,
+                escolaId: live.escolaId
+            },
+            live: sanitizarLiveExternaParaGuest(live, guestId),
+            encerrada: Boolean(!live.ativa && live.encerradaEm)
+        });
+    } catch (e) {
+        console.error('Erro em /public/live/entrar-externo:', e);
+        res.status(500).json({ success: false, error: 'Erro ao registrar acesso externo.' });
+    }
+});
+
+// 3. Stream em Tempo Real (SSE) 100% isolado para o Convidado Externo (filtra somente eventos daquela sala)
+router.get('/live/stream/:token', (req, res) => {
+    const segredo = process.env.JWT_SECRET;
+    const tokenLimpo = String(req.params.token || '').trim();
+    const guestJwt = String(req.query.gt || req.cookies?.token_convidado_live || '').trim();
+
+    if (!segredo || !guestJwt) {
+        return res.status(401).end();
+    }
+
+    let decoded = null;
+    try {
+        decoded = jwt.verify(guestJwt, segredo);
+    } catch (e) {
+        return res.status(401).end();
+    }
+
+    if (!decoded || decoded.tipo !== 'ConvidadoLive') return res.status(403).end();
+    if (decoded.tokenCriptografado !== tokenLimpo && decoded.codigoSala !== tokenLimpo) return res.status(403).end();
+    if (decoded.linkExpiraEm && Date.now() > new Date(decoded.linkExpiraEm).getTime()) return res.status(403).end();
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    if (!global.workspaceStream) {
+        const EventEmitter = require('events');
+        global.workspaceStream = new EventEmitter();
+        global.workspaceStream.setMaxListeners(200);
+    }
+
+    const meuGuestId = String(decoded.id || '');
+    const minhaEscola = String(decoded.escolaId || '');
+    const minhaLiveId = String(decoded.liveId || '');
+    const minhaSala = String(decoded.codigoSala || '');
+
+    const onEvento = (ev) => {
+        if (!ev || String(ev.escolaId || '') !== minhaEscola) return;
+
+        if (ev.type === 'VIDEO_LIVE_STATUS') {
+            if (ev.ativa && ev.live) {
+                if (String(ev.live.id) !== minhaLiveId && String(ev.live.codigoSala) !== minhaSala) return;
+                res.write(`data: ${JSON.stringify({
+                    type: 'VIDEO_LIVE_STATUS',
+                    ativa: true,
+                    live: sanitizarLiveExternaParaGuest(ev.live, meuGuestId),
+                    escolaId: minhaEscola
+                })}\n\n`);
+            } else {
+                const mesma = (!ev.liveId && !ev.codigoSala)
+                    || String(ev.liveId || '') === minhaLiveId
+                    || String(ev.codigoSala || '') === minhaSala;
+                if (!mesma) return;
+                res.write(`data: ${JSON.stringify({
+                    type: 'VIDEO_LIVE_STATUS',
+                    ativa: false,
+                    live: null,
+                    liveId: minhaLiveId,
+                    codigoSala: minhaSala,
+                    escolaId: minhaEscola
+                })}\n\n`);
+            }
+            return;
+        }
+
+        if (ev.type === 'VIDEO_LIVE_EVENTO') {
+            const mesmaSala = (ev.salaCodigo && String(ev.salaCodigo) === minhaSala)
+                || (ev.liveId && String(ev.liveId) === minhaLiveId);
+            if (!mesmaSala) return;
+
+            // Nunca envia dados pessoais de outros pedidos de entrada para o convidado
+            if (ev.subtipo === 'PEDIDO_ENTRADA') return;
+
+            if (ev.subtipo === 'RESPOSTA_ENTRADA') {
+                const auts = Array.isArray(ev.alunosAutorizados) ? ev.alunosAutorizados.map(String) : [];
+                const peds = Array.isArray(ev.pedidosEntrada) ? ev.pedidosEntrada : [];
+                res.write(`data: ${JSON.stringify({
+                    type: 'VIDEO_LIVE_EVENTO',
+                    subtipo: 'RESPOSTA_ENTRADA',
+                    salaCodigo: minhaSala,
+                    liveId: minhaLiveId,
+                    acao: ev.acao,
+                    alunoId: String(ev.alunoId || '') === meuGuestId ? meuGuestId : null,
+                    alunosAutorizados: auts.includes(meuGuestId) ? [meuGuestId] : [],
+                    pedidosEntrada: peds.filter(p => String(p.userId) === meuGuestId),
+                    escolaId: minhaEscola
+                })}\n\n`);
+                return;
+            }
+
+            res.write(`data: ${JSON.stringify(ev)}\n\n`);
+        }
+    };
+
+    const heartbeat = setInterval(() => { res.write(': ping\n\n'); }, 25000);
+    global.workspaceStream.on('evento_realtime', onEvento);
+
+    req.on('close', () => {
+        clearInterval(heartbeat);
+        global.workspaceStream.removeListener('evento_realtime', onEvento);
+    });
 });
 
 router.helpers = {

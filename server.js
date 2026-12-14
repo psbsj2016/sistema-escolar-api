@@ -53,7 +53,7 @@ app.use(cors({
         else callback(new Error('Acesso negado (CORS).'));
     },
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Guest-Live-Token'],
     credentials: true
 }));
 app.options('*', cors());
@@ -88,6 +88,15 @@ app.use('/auth/redefinir-senha', authLimiter);
 app.use('/auth/enviar-codigo', authLimiter);
 app.use('/public/enviar-codigo-contrato', authLimiter);
 app.use('/api/public/enviar-codigo-contrato', authLimiter);
+
+// Proteção contra spam no cadastro de convidados externos (leads) em Lives
+const guestLiveLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    message: { error: 'Muitas tentativas de acesso. Aguarde alguns minutos.' }
+});
+app.use('/public/live/entrar-externo', guestLiveLimiter);
+app.use('/api/public/live/entrar-externo', guestLiveLimiter);
 
 // =========================================================
 // 🔓 ROTAS PÚBLICAS (Não exigem login/token)

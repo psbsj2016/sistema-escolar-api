@@ -13,6 +13,89 @@ const os = require('os');
 const LIMITE_MB_VIDEO = 800;
 const PASTA_NUVEM_VIDEOS = 'workspace_video_aulas';
 const JANELA_PRESENCA_LIVE_MS = 65 * 1000;
+const VALIDADE_LINK_EXTERNO_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias (1 mês)
+
+// ⏳ Invalida automaticamente links externos após 30 dias, preservando 100% dos leads, histórico e presença
+async function invalidarLinksExternosExpirados(db, escolaId = null) {
+    try {
+        const agoraIso = new Date().toISOString();
+        const filtro = {
+            aceitaExternos: true,
+            linkExternoExpiraEm: { $ne: null, $lt: agoraIso }
+        };
+        if (escolaId) filtro.escolaId = String(escolaId).trim();
+        await db.collection('workspace_video_lives').updateMany(
+            filtro,
+            {
+                $set: {
+                    aceitaExternos: false,
+                    linkExternoExpirado: true,
+                    linkExternoInvalidadoEm: agoraIso
+                }
+            }
+        );
+    } catch (e) {}
+}
+
+// Rotina automática de fundo (a cada 6 horas) para expirar links vencidos mesmo sem acesso
+const _timerExpiracaoExternos = setInterval(() => {
+    connectDB().then(db => invalidarLinksExternosExpirados(db)).catch(() => {});
+}, 6 * 60 * 60 * 1000);
+if (typeof _timerExpiracaoExternos.unref === 'function') _timerExpiracaoExternos.unref();
+
+async function verificarLinkExternoValido(db, live) {
+    if (!live) return { valido: false, expirado: false, erro: 'Transmissão não encontrada.' };
+    const agoraMs = Date.now();
+    const expMs = live.linkExternoExpiraEm ? new Date(live.linkExternoExpiraEm).getTime() : 0;
+    if (live.linkExternoExpirado || (expMs > 0 && agoraMs > expMs)) {
+        if (live.aceitaExternos || !live.linkExternoExpirado) {
+            const agoraIso = new Date(agoraMs).toISOString();
+            await db.collection('workspace_video_lives').updateOne(
+                { id: live.id, escolaId: live.escolaId },
+                { $set: { aceitaExternos: false, linkExternoExpirado: true, linkExternoInvalidadoEm: agoraIso } }
+            ).catch(() => {});
+        }
+        return { valido: false, expirado: true, erro: 'Este link externo atingiu o prazo de 30 dias e expirou.' };
+    }
+    if (!live.aceitaExternos) {
+        return { valido: false, expirado: false, erro: 'Esta transmissão não aceita convidados externos.' };
+    }
+    return { valido: true, expirado: false };
+}
+
+// 🔒 Filtra o objeto da Live enviado ao Convidado Externo (não expõe dados de outros alunos/leads)
+function sanitizarLiveParaConvidado(live, guestId) {
+    if (!live) return null;
+    const gId = String(guestId || '');
+    const autorizados = Array.isArray(live.alunosAutorizados) ? live.alunosAutorizados.map(String) : [];
+    const pedidos = Array.isArray(live.pedidosEntrada) ? live.pedidosEntrada : [];
+    return {
+        id: live.id,
+        escolaId: live.escolaId,
+        titulo: live.titulo,
+        assunto: live.assunto,
+        destino: live.destino,
+        destinoNome: live.destinoNome,
+        professorNome: live.professorNome,
+        codigoSala: live.codigoSala,
+        tokenCriptografado: live.tokenCriptografado,
+        dataAgendada: live.dataAgendada || null,
+        ativa: Boolean(live.ativa),
+        lousaProjetada: Boolean(live.lousaProjetada),
+        aceitaExternos: Boolean(live.aceitaExternos),
+        linkExternoExpiraEm: live.linkExternoExpiraEm || null,
+        alunosAutorizados: autorizados.includes(gId) ? [gId] : [],
+        pedidosEntrada: pedidos.filter(p => String(p.userId) === gId),
+        enqueteAtiva: live.enqueteAtiva || null,
+        chatMensagens: Array.isArray(live.chatMensagens) ? live.chatMensagens : [],
+        mensagemFixada: live.mensagemFixada || null,
+        cronometroAtivo: live.cronometroAtivo || null,
+        faixaDestaque: live.faixaDestaque || null,
+        iniciadaEm: live.iniciadaEm || null,
+        inicioUsoEm: live.inicioUsoEm || null,
+        encerradaEm: live.encerradaEm || null
+    };
+}
 
 // 🔒 Fila de lock em memória por sala para eliminar condição de corrida em participantesAtivos e enquetes
 const _locksLive = new Map();
@@ -127,9 +210,12 @@ const uploadVideo = multer({
     limits: { fileSize: LIMITE_MB_VIDEO * 1024 * 1024, files: 2 }
 });
 
-// 🔒 Middleware de Autenticação + Garantia de Escola no JWT
+// 🔒 Middleware de Autenticação + Garantia de Escola no JWT (suporta ConvidadoLive já filtrado no auth.js)
 const verificarToken = async (req, res, next) => {
-    const token = req.cookies?.token_acesso || req.headers.authorization?.split(' ')[1];
+    const token = req.headers?.['x-guest-live-token']
+        || req.cookies?.token_acesso
+        || req.headers.authorization?.split(' ')[1]
+        || req.cookies?.token_convidado_live;
     if (!token || !req.escolaId) {
         return res.status(401).json({ error: 'Acesso negado. Faça login novamente.' });
     }
@@ -149,9 +235,9 @@ const gerarSlugAssunto = (texto) => {
 // 🛡️ Verifica estritamente pelo JWT + Banco de Dados se o utilizador é Professor, Gestor ou Secretaria
 async function verificarSeEhProfessorOuGestor(db, req) {
     try {
+        if (req.isConvidadoLive) return false;
         const tipoJwt = String(req.userTipo || '').trim().toLowerCase();
-        if (tipoJwt === 'aluno') return false;
-
+        if (tipoJwt === 'aluno' || tipoJwt === 'convidadolive') return false;
         const idToken = String(req.userId || '').trim();
         if (!idToken) return false;
 
@@ -776,6 +862,8 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
         const tokenCriptografado = gerarTokenLiveCriptografado(escolaId, destino);
         const codigoSalaMeet = `PlayClass_${escolaId}_${tokenCriptografado}`.replace(/[^a-zA-Z0-9_]/g, '');
         const agoraIso = new Date().toISOString();
+        const aceitaExternos = Boolean(b.aceitaExternos);
+        const linkExternoExpiraEm = aceitaExternos ? new Date(Date.now() + VALIDADE_LINK_EXTERNO_MS).toISOString() : null;
 
         const registoLive = {
             id: 'live_' + crypto.randomUUID(),
@@ -789,6 +877,9 @@ router.post('/live/gerar-link', verificarToken, async (req, res) => {
             codigoSala: codigoSalaMeet,
             tokenCriptografado: tokenCriptografado,
             dataAgendada: dataAgendada,
+            aceitaExternos: aceitaExternos,
+            linkExternoExpiraEm: linkExternoExpiraEm,
+            linkExternoExpirado: false,
             ativa: false,
             alunosAutorizados: [],
             pedidosEntrada: [],
@@ -923,11 +1014,20 @@ router.post('/live/iniciar', verificarToken, async (req, res) => {
                 : { tokenCriptografado: b.tokenCriptografado, escolaId };
             const previa = await db.collection('workspace_video_lives').findOne(filtroPrevia);
             if (previa) {
+                const aceitaExtFinal = b.aceitaExternos !== undefined ? Boolean(b.aceitaExternos) : Boolean(previa.aceitaExternos);
+                const expiraExtFinal = aceitaExtFinal
+                    ? (previa.linkExternoExpiraEm && !previa.linkExternoExpirado
+                        ? previa.linkExternoExpiraEm
+                        : new Date(Date.now() + VALIDADE_LINK_EXTERNO_MS).toISOString())
+                    : (previa.linkExternoExpiraEm || null);
                 const camposUpdate = {
                     titulo: String(b.titulo || previa.titulo || 'Aula Ao Vivo').trim(),
                     assunto: String(b.assunto || previa.assunto || 'Aulas Ao Vivo Gravadas').trim(),
                     destino: b.destino || previa.destino || 'global',
                     destinoNome: b.destinoNome || previa.destinoNome || 'Todas as Turmas',
+                    aceitaExternos: aceitaExtFinal,
+                    linkExternoExpiraEm: expiraExtFinal,
+                    linkExternoExpirado: aceitaExtFinal ? false : Boolean(previa.linkExternoExpirado),
                     ativa: true,
                     alunosAutorizados: Array.isArray(previa.alunosAutorizados) ? previa.alunosAutorizados : [],
                     pedidosEntrada: Array.isArray(previa.pedidosEntrada) ? previa.pedidosEntrada : [],
@@ -946,6 +1046,8 @@ router.post('/live/iniciar', verificarToken, async (req, res) => {
             const destino = b.destino || 'global';
             const tokenCriptografado = gerarTokenLiveCriptografado(escolaId, destino);
             const codigoSalaMeet = `PlayClass_${escolaId}_${tokenCriptografado}`.replace(/[^a-zA-Z0-9_]/g, '');
+            const aceitaExternosNova = Boolean(b.aceitaExternos);
+            const linkExternoExpiraNova = aceitaExternosNova ? new Date(Date.now() + VALIDADE_LINK_EXTERNO_MS).toISOString() : null;
 
             liveAtivada = {
                 id: 'live_' + crypto.randomUUID(),
@@ -959,6 +1061,9 @@ router.post('/live/iniciar', verificarToken, async (req, res) => {
                 codigoSala: codigoSalaMeet,
                 tokenCriptografado: tokenCriptografado,
                 dataAgendada: b.dataAgendada || null,
+                aceitaExternos: aceitaExternosNova,
+                linkExternoExpiraEm: linkExternoExpiraNova,
+                linkExternoExpirado: false,
                 ativa: true,
                 alunosAutorizados: [],
                 pedidosEntrada: [],
@@ -1016,44 +1121,72 @@ router.post('/live/pedir-entrada', verificarToken, async (req, res) => {
             return res.status(404).json({ success: false, error: 'Nenhuma transmissão ativa encontrada neste momento.' });
         }
 
-       const { turmasNorm: minhasTurmasNorm, todosIds: meusIdsAluno } = await obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId);
-        if (!itemLiberadoParaTurmasDoAluno(live, minhasTurmasNorm, meusIdsAluno)) {
-            return res.status(403).json({
-                success: false,
-                error: `Esta transmissão pertence exclusivamente à turma "${live.destinoNome || 'selecionada'}".`
-            });
-        }
-
         const autorizados = Array.isArray(live.alunosAutorizados) ? live.alunosAutorizados.map(String) : [];
-
-        if (meusIdsAluno.some(id => autorizados.includes(id))) {
-            return res.status(200).json({ success: true, status: 'autorizado', live });
-        }
-
         let avatarAluno = null;
-        const contaUser = await db.collection('usuarios').findOne({
-            escolaId,
-            $or: [{ id: userId }, ...(alunoRefId ? [{ alunoRefId: alunoRefId }] : [])]
-        });
-        if (contaUser && contaUser.avatar) avatarAluno = contaUser.avatar;
+        let nomeFinalPedido = userName;
+        let dadosExtraExterno = {};
+
+        if (req.isConvidadoLive) {
+            if (String(live.id) !== String(req.guestLiveId) && String(live.codigoSala) !== String(req.guestSalaCodigo)) {
+                return res.status(403).json({ success: false, error: 'Acesso restrito à transmissão convidada.' });
+            }
+            const chkExt = await verificarLinkExternoValido(db, live);
+            if (!chkExt.valido) {
+                return res.status(403).json({ success: false, linkExpirado: chkExt.expirado, error: chkExt.erro });
+            }
+            if (autorizados.includes(userId)) {
+                return res.status(200).json({ success: true, status: 'autorizado', live: sanitizarLiveParaConvidado(live, userId) });
+            }
+            nomeFinalPedido = req.usuarioNome || userName;
+            dadosExtraExterno = {
+                isExterno: true,
+                email: req.guestEmail || '',
+                whatsapp: req.guestWhatsapp || ''
+            };
+        } else {
+            const { turmasNorm: minhasTurmasNorm, todosIds: meusIdsAluno } = await obterIdentidadeCompletaAluno(db, userId, alunoRefId, escolaId);
+            if (!itemLiberadoParaTurmasDoAluno(live, minhasTurmasNorm, meusIdsAluno)) {
+                return res.status(403).json({
+                    success: false,
+                    error: `Esta transmissão pertence exclusivamente à turma "${live.destinoNome || 'selecionada'}".`
+                });
+            }
+            if (meusIdsAluno.some(id => autorizados.includes(id))) {
+                return res.status(200).json({ success: true, status: 'autorizado', live });
+            }
+            const contaUser = await db.collection('usuarios').findOne({
+                escolaId,
+                $or: [{ id: userId }, ...(alunoRefId ? [{ alunoRefId: alunoRefId }] : [])]
+            });
+            if (contaUser && contaUser.avatar) avatarAluno = contaUser.avatar;
+            if (contaUser && contaUser.nome) nomeFinalPedido = contaUser.nome;
+        }
 
         const pedidosAtuais = Array.isArray(live.pedidosEntrada) ? [...live.pedidosEntrada] : [];
         const jaPediu = pedidosAtuais.some(p => String(p.userId) === userId);
 
         const novoPedido = {
             userId: userId,
-            alunoRefId: alunoRefId,
-            userName: (contaUser && contaUser.nome) ? contaUser.nome : userName,
+            alunoRefId: req.isConvidadoLive ? '' : alunoRefId,
+            userName: nomeFinalPedido,
             avatar: avatarAluno,
+            ...dadosExtraExterno,
             horario: new Date().toISOString()
         };
 
         if (!jaPediu) {
             pedidosAtuais.push(novoPedido);
             await db.collection('workspace_video_lives').updateOne(
-                { id: live.id, escolaId },
-                { $set: { pedidosEntrada: pedidosAtuais } }
-            );
+            { id: live.id, escolaId },
+            { $set: { alunosAutorizados: autorizados, pedidosEntrada: pedidos } }
+        );
+
+        if (alunosLiberadosAgora.length > 0) {
+            db.collection('leads_lives').updateMany(
+                { escolaId, liveId: live.id, id: { $in: alunosLiberadosAgora } },
+                { $set: { aprovadoNaPortaria: true, aprovadoEm: new Date().toISOString() } }
+            ).catch(() => {});
+        }
         }
 
         if (global.workspaceStream) {
@@ -1222,11 +1355,31 @@ router.get('/live/historico', verificarToken, async (req, res) => {
         if (!podeVer) return res.status(403).json({ error: 'Acesso restrito.' });
 
         const escolaId = obterEscolaIdSeguro(req);
-        const historico = await db.collection('workspace_video_lives')
+        await invalidarLinksExternosExpirados(db, escolaId);
+
+        const historicoBruto = await db.collection('workspace_video_lives')
             .find({ escolaId })
             .sort({ criadaEm: -1, iniciadaEm: -1 })
             .limit(80)
             .toArray();
+
+        const liveIds = historicoBruto.map(h => h.id).filter(Boolean);
+        const contagemLeads = {};
+        if (liveIds.length > 0) {
+            const leadsDocs = await db.collection('leads_lives')
+                .find({ escolaId, liveId: { $in: liveIds } })
+                .project({ liveId: 1 })
+                .toArray();
+            leadsDocs.forEach(l => {
+                const k = String(l.liveId || '');
+                if (k) contagemLeads[k] = (contagemLeads[k] || 0) + 1;
+            });
+        }
+
+        const historico = historicoBruto.map(h => ({
+            ...h,
+            totalLeads: contagemLeads[h.id] || 0
+        }));
 
         res.status(200).json({ success: true, historico });
     } catch (error) {
@@ -1249,6 +1402,26 @@ router.delete('/live/historico/:id', verificarToken, async (req, res) => {
     }
 });
 
+// 🎯 Listar Leads externos capturados em uma Live (preservados mesmo após expiração de 30 dias)
+router.get('/live/:liveId/leads', verificarToken, async (req, res) => {
+    try {
+        const db = await connectDB();
+        const podeVer = await verificarSeEhProfessorOuGestor(db, req);
+        if (!podeVer) return res.status(403).json({ error: 'Acesso restrito.' });
+
+        const escolaId = obterEscolaIdSeguro(req);
+        const liveId = String(req.params.liveId || '').trim();
+        const leads = await db.collection('leads_lives')
+            .find({ escolaId, liveId })
+            .sort({ ultimaEntradaEm: -1, criadoEm: -1 })
+            .toArray();
+
+        res.status(200).json({ success: true, leads });
+    } catch (error) {
+        res.status(500).json({ success: false, error: 'Erro ao carregar leads da live.' });
+    }
+});
+
 // 🔐 Validar Acesso via Link Criptografado (#live-lvk_...) com Bloqueio Estrito de Escola e Turma
 router.get('/live/acesso/:token', verificarToken, async (req, res) => {
     try {
@@ -1265,6 +1438,18 @@ router.get('/live/acesso/:token', verificarToken, async (req, res) => {
 
         if (!live) {
             return res.status(404).json({ success: false, error: 'Link de transmissão inválido ou pertencente a outra instituição.' });
+        }
+
+        if (req.isConvidadoLive) {
+            if (String(live.id) !== String(req.guestLiveId)) {
+                return res.status(403).json({ success: false, error: 'Acesso restrito à transmissão convidada.' });
+            }
+            const chkExt = await verificarLinkExternoValido(db, live);
+            if (!chkExt.valido) {
+                return res.status(403).json({ success: false, linkExpirado: chkExt.expirado, error: chkExt.erro });
+            }
+            const encerrada = Boolean(!live.ativa && live.encerradaEm);
+            return res.status(200).json({ success: true, live: sanitizarLiveParaConvidado(live, userId), encerrada });
         }
 
         const isGestorOuProf = await verificarSeEhProfessorOuGestor(db, req);
@@ -1304,6 +1489,18 @@ router.post('/live/evento', verificarToken, async (req, res) => {
         ]);
         if (eventosExclusivosProf.has(subtipo) && !isProfEvento) {
             return res.status(403).json({ error: 'Ação restrita ao Professor ou Gestor.' });
+        }
+
+        if (req.isConvidadoLive) {
+            if (!b.salaCodigo || String(b.salaCodigo).trim() !== String(req.guestSalaCodigo)) {
+                return res.status(403).json({ error: 'Acesso restrito à sala autorizada.' });
+            }
+            const liveCheck = await db.collection('workspace_video_lives').findOne({ id: req.guestLiveId, escolaId, ativa: true });
+            const chkExt = await verificarLinkExternoValido(db, liveCheck);
+            const auts = Array.isArray(liveCheck?.alunosAutorizados) ? liveCheck.alunosAutorizados.map(String) : [];
+            if (!liveCheck || !chkExt.valido || !auts.includes(String(req.userId))) {
+                return res.status(403).json({ error: 'Aguarde a aprovação do professor na portaria.' });
+            }
         }
 
         const autorIdSeguro = (isProfEvento && b.autorId) ? String(b.autorId).trim() : String(req.userId || '').trim();
@@ -1566,6 +1763,23 @@ router.post('/live/presenca', verificarToken, async (req, res) => {
                 return { ok: false, participantes: [] };
             }
 
+            if (req.isConvidadoLive) {
+                if (String(live.id) !== String(req.guestLiveId)) {
+                    return { ok: false, bloqueado: true, participantes: [] };
+                }
+                const chkExt = await verificarLinkExternoValido(db, live);
+                const auts = Array.isArray(live.alunosAutorizados) ? live.alunosAutorizados.map(String) : [];
+                if (!chkExt.valido || !auts.includes(String(userId))) {
+                    return { ok: false, bloqueado: true, participantes: [] };
+                }
+                if (acao === 'entrar') {
+                    db.collection('leads_lives').updateOne(
+                        { escolaId, liveId: live.id, id: String(userId) },
+                        { $set: { participou: true, ultimaParticipacaoEm: new Date().toISOString() } }
+                    ).catch(() => {});
+                }
+            }
+
             const agoraMs = Date.now();
             const agoraIso = new Date(agoraMs).toISOString();
             const listaAnterior = Array.isArray(live.participantesAtivos) ? live.participantesAtivos : [];
@@ -1593,6 +1807,9 @@ router.post('/live/presenca', verificarToken, async (req, res) => {
                     userId: userId || peerId,
                     nome: nome,
                     role: role,
+                    isExterno: Boolean(req.isConvidadoLive || regAntigo?.isExterno),
+                    email: req.guestEmail || regAntigo?.email || '',
+                    whatsapp: req.guestWhatsapp || regAntigo?.whatsapp || '',
                     entrouEm: regAntigo?.entrouEm || existente?.entrouEm || agoraIso,
                     ultimaVezEm: agoraIso,
                     tempoTotalSeg: (Number(regAntigo?.tempoTotalSeg) || 0) + deltaSeg
