@@ -1177,16 +1177,9 @@ router.post('/live/pedir-entrada', verificarToken, async (req, res) => {
         if (!jaPediu) {
             pedidosAtuais.push(novoPedido);
             await db.collection('workspace_video_lives').updateOne(
-            { id: live.id, escolaId },
-            { $set: { alunosAutorizados: autorizados, pedidosEntrada: pedidos } }
-        );
-
-        if (alunosLiberadosAgora.length > 0) {
-            db.collection('leads_lives').updateMany(
-                { escolaId, liveId: live.id, id: { $in: alunosLiberadosAgora } },
-                { $set: { aprovadoNaPortaria: true, aprovadoEm: new Date().toISOString() } }
-            ).catch(() => {});
-        }
+                { id: live.id, escolaId },
+                { $set: { pedidosEntrada: pedidosAtuais } }
+            );
         }
 
         if (global.workspaceStream) {
@@ -1251,6 +1244,13 @@ router.post('/live/responder-entrada', verificarToken, async (req, res) => {
             { id: live.id, escolaId },
             { $set: { alunosAutorizados: autorizados, pedidosEntrada: pedidos } }
         );
+
+        if (alunosLiberadosAgora.length > 0) {
+            db.collection('leads_lives').updateMany(
+                { escolaId, liveId: live.id, id: { $in: alunosLiberadosAgora } },
+                { $set: { aprovadoNaPortaria: true, aprovadoEm: new Date().toISOString() } }
+            ).catch(() => {});
+        }
 
         if (global.workspaceStream) {
             global.workspaceStream.emit('evento_realtime', {
