@@ -126,6 +126,18 @@ function extrairMiniaturaYoutube(url) {
     return m ? `https://img.youtube.com/vi/${m[1]}/hqdefault.jpg` : null;
 }
 
+function extrairMiniaturaCloudinary(url) {
+    const s = String(url || '').trim();
+    if (!s || !s.includes('res.cloudinary.com') || !s.includes('/video/upload/')) return null;
+    const [prefixo, restoRaw] = s.split('/video/upload/');
+    if (!restoRaw) return null;
+    const caminhoSemQuery = restoRaw.split('?')[0].replace(/^(?:[^/]*,[^/]*\/)+/, '');
+    const caminhoJpg = /\.[a-z0-9]{2,5}$/i.test(caminhoSemQuery)
+        ? caminhoSemQuery.replace(/\.[a-z0-9]{2,5}$/i, '.jpg')
+        : `${caminhoSemQuery}.jpg`;
+    return `${prefixo}/video/upload/so_auto,f_jpg,q_auto,w_640,c_fill/${caminhoJpg}`;
+}
+
 // 🧹 Remove participantes cujo último sinal de vida (heartbeat) já expirou
 function limparParticipantesExpirados(lista, agoraMs = Date.now()) {
     if (!Array.isArray(lista)) return [];
@@ -456,10 +468,7 @@ router.post('/upload-video', verificarToken, async (req, res) => {
                 public_id: publicId
             });
 
-            let miniaturaAuto = null;
-            if (resultado.secure_url && resultado.secure_url.includes('/video/upload/')) {
-                miniaturaAuto = resultado.secure_url.replace(/\.(mp4|webm|mov|mkv|ogg)$/i, '.jpg');
-            }
+            const miniaturaAuto = extrairMiniaturaCloudinary(resultado.secure_url);
 
             res.status(200).json({
                 success: true,
@@ -523,7 +532,11 @@ router.get('/catalogo', verificarToken, async (req, res) => {
             const meuProg = (chaveUserDoc && progressoPorAluno && progressoPorAluno[chaveUserDoc])
                 ? { [chaveUserDoc]: progressoPorAluno[chaveUserDoc] }
                 : {};
-            return { ...restoVideo, progressoPorAluno: meuProg, minhaAnotacao: minhaNota };
+            let capaAjustada = restoVideo.miniatura || null;
+            if (!capaAjustada || (capaAjustada.includes('res.cloudinary.com') && capaAjustada.includes('/video/upload/') && !capaAjustada.includes('so_auto'))) {
+                capaAjustada = extrairMiniaturaCloudinary(restoVideo.urlVideo) || extrairMiniaturaYoutube(restoVideo.urlVideo) || capaAjustada;
+            }
+            return { ...restoVideo, miniatura: capaAjustada, progressoPorAluno: meuProg, minhaAnotacao: minhaNota };
         });
 
         const mapaAssuntos = {};
@@ -607,7 +620,7 @@ router.post('/videos', verificarToken, async (req, res) => {
             ordemSequencia = qtdNoAssunto + 1;
         }
 
-        const miniaturaFinal = b.miniatura || extrairMiniaturaYoutube(urlVideoLimpa) || null;
+        const miniaturaFinal = b.miniatura || extrairMiniaturaCloudinary(urlVideoLimpa) || extrairMiniaturaYoutube(urlVideoLimpa) || null;
 
         const novoVideo = {
             id: 'vid_' + crypto.randomUUID(),
@@ -696,19 +709,29 @@ router.put('/videos/:id', verificarToken, async (req, res) => {
             camposAtualizados.materialNome = b.materialNome ? String(b.materialNome).trim() : null;
         }
 
+        const urlFinalEdit = (b.urlVideo && String(b.urlVideo).trim())
+            ? String(b.urlVideo).trim()
+            : (existente.urlVideo || '');
+
         if (b.urlVideo && String(b.urlVideo).trim()) {
-            const novaUrl = String(b.urlVideo).trim();
-            if (existente.urlVideo && novaUrl !== existente.urlVideo) {
+            if (existente.urlVideo && urlFinalEdit !== existente.urlVideo) {
                 const publicIdAntigo = extrairPublicIdCloudinary(existente.urlVideo);
                 if (publicIdAntigo) {
                     cloudinary.uploader.destroy(publicIdAntigo, { resource_type: 'video' }).catch(() => {});
                 }
             }
-            camposAtualizados.urlVideo = novaUrl;
-            camposAtualizados.miniatura = b.miniatura || extrairMiniaturaYoutube(novaUrl) || existente.miniatura || null;
+            camposAtualizados.urlVideo = urlFinalEdit;
             if (b.duracaoSegundos !== undefined && Number(b.duracaoSegundos) > 0) {
                 camposAtualizados.duracaoSegundos = Number(b.duracaoSegundos);
             }
+        }
+
+        if (b.miniatura !== undefined) {
+            camposAtualizados.miniatura = b.miniatura
+                ? String(b.miniatura).trim()
+                : (extrairMiniaturaCloudinary(urlFinalEdit) || extrairMiniaturaYoutube(urlFinalEdit) || null);
+        } else if (!existente.miniatura && urlFinalEdit) {
+            camposAtualizados.miniatura = extrairMiniaturaCloudinary(urlFinalEdit) || extrairMiniaturaYoutube(urlFinalEdit) || null;
         }
 
         await db.collection('workspace_video_aulas').updateOne(

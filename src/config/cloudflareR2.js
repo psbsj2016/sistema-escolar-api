@@ -31,10 +31,22 @@ const MIMES_BLOQUEADOS = new Set([
     'application/x-msdownload'
 ]);
 
-function validarArquivoSeguro(nomeOriginal, mimetype) {
+const MIME_POR_EXTENSAO = {
+    '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
+    '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo',
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
+    '.webp': 'image/webp', '.gif': 'image/gif',
+    '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
+    '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.pdf': 'application/pdf'
+};
+
+function validarArquivoSeguro(nomeOriginal, mimetype, inferirSeGenerico = false) {
     const nomeLimpo = String(nomeOriginal || '').trim();
     const extensao = path.extname(nomeLimpo).toLowerCase();
-    const mimeLimpo = String(mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    let mimeLimpo = String(mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    if (inferirSeGenerico && (!mimeLimpo || mimeLimpo === 'application/octet-stream') && MIME_POR_EXTENSAO[extensao]) {
+        mimeLimpo = MIME_POR_EXTENSAO[extensao];
+    }
 
     if (!extensao || !EXTENSOES_PERMITIDAS.has(extensao)) {
         throw new Error(`Tipo de arquivo não permitido (${extensao || 'sem extensão'}).`);
@@ -52,7 +64,7 @@ function validarArquivoSeguro(nomeOriginal, mimetype) {
 // Upload direto pelo servidor (arquivos pequenos)
 const enviarParaR2 = async (fileBuffer, nomeOriginal, mimetype) => {
     try {
-        const { extensao, mimeLimpo, baseUrl } = validarArquivoSeguro(nomeOriginal, mimetype);
+        const { extensao, mimeLimpo, baseUrl } = validarArquivoSeguro(nomeOriginal, mimetype, true);
         const hash = crypto.randomBytes(8).toString('hex');
         const nomeArquivo = `documentos/${Date.now()}-${hash}${extensao}`;
 
